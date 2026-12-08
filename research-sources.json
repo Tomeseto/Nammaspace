@@ -1,0 +1,330 @@
+[
+  {
+    "group": "Video",
+    "repo": "FFmpeg/FFmpeg",
+    "url": "https://github.com/FFmpeg/FFmpeg",
+    "description": "Mirror of https://git.ffmpeg.org/ffmpeg.git",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Video",
+    "repo": "opencv/opencv",
+    "url": "https://github.com/opencv/opencv",
+    "description": "Open Source Computer Vision Library",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Video",
+    "repo": "PyAV-Org/PyAV",
+    "url": "https://github.com/PyAV-Org/PyAV",
+    "description": "\ufeff\ufeffPythonic bindings for FFmpeg's libraries.",
+    "code_license": "BSD-3-Clause",
+    "archived": false
+  },
+  {
+    "group": "Video",
+    "repo": "facebookresearch/co-tracker",
+    "url": "https://github.com/facebookresearch/co-tracker",
+    "description": "CoTracker is a model for tracking any point (pixel) on a video.",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Video",
+    "repo": "facebookresearch/sam2",
+    "url": "https://github.com/facebookresearch/sam2",
+    "description": "The repository provides code for running inference with the Meta Segment Anything Model 2 (SAM 2), links for downloading the trained model checkpoints, and example notebooks that show how to use the model.",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Poses",
+    "repo": "colmap/colmap",
+    "url": "https://github.com/colmap/colmap",
+    "description": "COLMAP - Structure-from-Motion and Multi-View Stereo",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Poses",
+    "repo": "colmap/glomap",
+    "url": "https://github.com/colmap/glomap",
+    "description": "[DEPRECATED] GLOMAP - Global Structured-from-Motion Revisited",
+    "code_license": "BSD-3-Clause",
+    "archived": true
+  },
+  {
+    "group": "Poses",
+    "repo": "cvg/Hierarchical-Localization",
+    "url": "https://github.com/cvg/Hierarchical-Localization",
+    "description": "Visual localization made easy with hloc",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Poses",
+    "repo": "Shiaoming/ALIKED",
+    "url": "https://github.com/Shiaoming/ALIKED",
+    "description": "ALIKED: A Lighter Keypoint and Descriptor Extraction Network via Deformable Transformation",
+    "code_license": "BSD-3-Clause",
+    "archived": false
+  },
+  {
+    "group": "Poses",
+    "repo": "cvg/LightGlue",
+    "url": "https://github.com/cvg/LightGlue",
+    "description": "LightGlue: Local Feature Matching at Light Speed (ICCV 2023)",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Poses",
+    "repo": "Parskatt/RoMa",
+    "url": "https://github.com/Parskatt/RoMa",
+    "description": "[CVPR 2024] RoMa: Robust Dense Feature Matching; RoMa is the robust dense feature matcher capable of estimating pixel-dense warps and reliable certainties for almost any image pair.",
+    "code_license": "MIT",
+    "archived": false
+  },
+  {
+    "group": "Geometry priors",
+    "repo": "facebookresearch/vggt",
+    "url": "https://github.com/facebookresearch/vggt",
+    "description": "[CVPR 2025 Best Paper Award] VGGT: Visual Geometry Grounded Transformer",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Geometry priors",
+    "repo": "naver/mast3r",
+    "url": "https://github.com/naver/mast3r",
+    "description": "Grounding Image Matching in 3D with MASt3R",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Geometry priors",
+    "repo": "rmurai0610/MASt3R-SLAM",
+    "url": "https://github.com/rmurai0610/MASt3R-SLAM",
+    "description": "[CVPR 2025] MASt3R-SLAM: Real-Time Dense SLAM with 3D Reconstruction Priors",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Geometry priors",
+    "repo": "ByteDance-Seed/Depth-Anything-3",
+    "url": "https://github.com/ByteDance-Seed/Depth-Anything-3",
+    "description": "Depth Anything 3",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Geometry priors",
+    "repo": "DepthAnything/Video-Depth-Anything",
+    "url": "https://github.com/DepthAnything/Video-Depth-Anything",
+    "description": "[CVPR 2025 Highlight] Video Depth Anything: Consistent Depth Estimation for Super-Long Videos",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Geometry priors",
+    "repo": "microsoft/MoGe",
+    "url": "https://github.com/microsoft/MoGe",
+    "description": "[CVPR'25 Oral] MoGe: Unlocking Accurate Monocular Geometry Estimation for Open-Domain Images with Optimal Training Supervision",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Geometry priors",
+    "repo": "facebookresearch/map-anything",
+    "url": "https://github.com/facebookresearch/map-anything",
+    "description": "MapAnything: Universal Feed-Forward Metric 3D Reconstruction",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Training",
+    "repo": "nerfstudio-project/gsplat",
+    "url": "https://github.com/nerfstudio-project/gsplat",
+    "description": "CUDA accelerated rasterization of gaussian splatting",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Training",
+    "repo": "nerfstudio-project/nerfstudio",
+    "url": "https://github.com/nerfstudio-project/nerfstudio",
+    "description": "A collaboration friendly studio for NeRFs",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Training",
+    "repo": "MrNeRF/LichtFeld-Studio",
+    "url": "https://github.com/MrNeRF/LichtFeld-Studio",
+    "description": "Train, inspect, edit, automate, and export 3D Gaussian Splatting scenes from a single native application.",
+    "code_license": "GPL-3.0",
+    "archived": false
+  },
+  {
+    "group": "Training",
+    "repo": "ArthurBrussee/brush",
+    "url": "https://github.com/ArthurBrussee/brush",
+    "description": "3D Reconstruction for all",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Training",
+    "repo": "pierotofy/OpenSplat",
+    "url": "https://github.com/WebODM/OpenSplat",
+    "description": "Production-grade 3D gaussian splatting with CPU/GPU support for Windows, Mac and Linux \ud83d\udca6",
+    "code_license": "AGPL-3.0",
+    "archived": false
+  },
+  {
+    "group": "Fidelity",
+    "repo": "TY424/AbsGS",
+    "url": "https://github.com/TY424/AbsGS",
+    "description": null,
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Fidelity",
+    "repo": "autonomousvision/mip-splatting",
+    "url": "https://github.com/autonomousvision/mip-splatting",
+    "description": "[CVPR'24 Best Student Paper] Mip-Splatting: Alias-free 3D Gaussian Splatting",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Fidelity",
+    "repo": "nv-tlabs/3dgrut",
+    "url": "https://github.com/nv-tlabs/3dgrut",
+    "description": "Ray tracing and hybrid rasterization of Gaussian particles",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Fidelity",
+    "repo": "maturk/dn-splatter",
+    "url": "https://github.com/maturk/dn-splatter",
+    "description": "DN-Splatter + AGS-Mesh: Depth and Normal Priors for Gaussian Splatting",
+    "code_license": "Apache-2.0",
+    "archived": false
+  },
+  {
+    "group": "Fidelity",
+    "repo": "hbb1/2d-gaussian-splatting",
+    "url": "https://github.com/hbb1/2d-gaussian-splatting",
+    "error": "HTTP Error 403: rate limit exceeded"
+  },
+  {
+    "group": "Fidelity",
+    "repo": "Anttwo/SuGaR",
+    "url": "https://github.com/Anttwo/SuGaR",
+    "error": "HTTP Error 403: rate limit exceeded"
+  },
+  {
+    "group": "Fidelity",
+    "repo": "city-super/Scaffold-GS",
+    "url": "https://github.com/city-super/Scaffold-GS",
+    "description": "[CVPR 2024 Highlight] Scaffold-GS: Structured 3D Gaussians for View-Adaptive Rendering",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Buildings",
+    "repo": "graphdeco-inria/hierarchical-3d-gaussians",
+    "url": "https://github.com/graphdeco-inria/hierarchical-3d-gaussians",
+    "description": "Official implementation of the SIGGRAPH 2024 paper \"A Hierarchical 3D Gaussian Representation for Real-Time Rendering of Very Large Datasets\"",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Buildings",
+    "repo": "city-super/Octree-GS",
+    "url": "https://github.com/city-super/Octree-GS",
+    "description": "[TPAMI 2025] Octree-GS: Towards Consistent Real-time Rendering with LOD-Structured 3D Gaussians",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Geometry and mesh",
+    "repo": "isl-org/Open3D",
+    "url": "https://github.com/isl-org/Open3D",
+    "description": "Open3D: A Modern Library for 3D Data Processing",
+    "code_license": "NOASSERTION",
+    "archived": false
+  },
+  {
+    "group": "Geometry and mesh",
+    "repo": "cdcseacave/openMVS",
+    "url": "https://github.com/cdcseacave/openMVS",
+    "description": "open Structure-fom-Motion and Multi-View Stereo reconstruction library",
+    "code_license": "AGPL-3.0",
+    "archived": false
+  },
+  {
+    "group": "Geometry and mesh",
+    "repo": "Anttwo/MILo",
+    "url": "https://github.com/Anttwo/MILo",
+    "error": "HTTP Error 403: rate limit exceeded"
+  },
+  {
+    "group": "Rendering",
+    "repo": "mrdoob/three.js",
+    "url": "https://github.com/mrdoob/three.js",
+    "description": "JavaScript 3D Library.",
+    "code_license": "MIT",
+    "archived": false
+  },
+  {
+    "group": "Rendering",
+    "repo": "sparkjsdev/spark",
+    "url": "https://github.com/sparkjsdev/spark",
+    "description": ":sparkles:  An advanced 3D Gaussian Splatting renderer for THREE.js",
+    "code_license": "MIT",
+    "archived": false
+  },
+  {
+    "group": "Rendering",
+    "repo": "playcanvas/engine",
+    "url": "https://github.com/playcanvas/engine",
+    "error": "HTTP Error 403: rate limit exceeded"
+  },
+  {
+    "group": "Rendering",
+    "repo": "playcanvas/supersplat",
+    "url": "https://github.com/playcanvas/supersplat",
+    "description": "3D Gaussian Splat Editor",
+    "code_license": "MIT",
+    "archived": false
+  },
+  {
+    "group": "Rendering",
+    "repo": "nianticlabs/spz",
+    "url": "https://github.com/nianticlabs/spz",
+    "error": "HTTP Error 403: rate limit exceeded"
+  },
+  {
+    "group": "Rendering",
+    "repo": "playcanvas/splat-transform",
+    "url": "https://github.com/playcanvas/splat-transform",
+    "error": "HTTP Error 403: rate limit exceeded"
+  },
+  {
+    "group": "Rendering",
+    "repo": "KhronosGroup/glTF",
+    "url": "https://github.com/KhronosGroup/glTF",
+    "error": "HTTP Error 403: rate limit exceeded"
+  },
+  {
+    "group": "Rendering",
+    "repo": "mkkellogg/GaussianSplats3D",
+    "url": "https://github.com/mkkellogg/GaussianSplats3D",
+    "error": "HTTP Error 403: rate limit exceeded"
+  }
+]

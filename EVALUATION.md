@@ -1,0 +1,9 @@
+# Evaluation
+
+Brush excludes every eighth lexicographically ordered registered image from appearance training, starting at index zero. dataset.json records exact memberships. The engine renders validation images at the evaluation iteration and writes mean PSNR and SSIM to its log. report.py reads those results and the export metadata. Camera localization and sparse initialization use the entire selected sequence. Neighboring frames have overlapping content, so this protocol estimates interpolation within a trajectory. A separately filmed pass and its camera localization are still needed to measure generalization to unseen paths.
+
+Inspect exports/eval_<iteration> against the matching undistorted images. In the viewer, start on the first registered camera, replay the trajectory, then move away from it to inspect coverage and floaters. Review sharpness (25%), floaters and streaks (20%), geometry (20%), walkthrough consistency (15%), completeness (10%), rendering performance (5%) and colour (5%). Record human scores only after inspection. No human approval score has been entered.
+
+Check registration fraction, discarded components, reprojection error and relative trajectory steps. Latest runs record abrupt step warnings and median track length. A low reprojection error by itself cannot establish global scale, loop consistency or metric accuracy. With a mesh, compare it against sparse points and Gaussians in the same frame. LPIPS and independent depth ground truth are unavailable in this installation.
+
+Use the same input hash and selected views for comparisons. For an isolated trainer study, also reuse the exact calibrated dataset. Runtime frame-time readouts measure browser animation frame intervals. Browser scheduling and display refresh affect those values. Viewer screenshots are under the corresponding run directories.

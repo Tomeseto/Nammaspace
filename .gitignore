@@ -1,0 +1,11 @@
+*.mov
+*.mp4
+*.ply
+*.db
+*.log
+tools/*
+!tools/research.py
+!tools/.gitkeep
+data/
+node_modules/
+__pycache__/

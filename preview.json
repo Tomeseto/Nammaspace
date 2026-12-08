@@ -1,0 +1,11 @@
+{
+  "start": 30,
+  "seconds": 20,
+  "fps": 2,
+  "resolution": 640,
+  "iterations": 1000,
+  "budget": 100000,
+  "seed": 42,
+  "matcher": "sequential",
+  "selector": "quality"
+}
