@@ -160,6 +160,13 @@ class ReconstructionWorker:
                     patch["num_gaussians"] = data.get("num_gaussians")
                     patch["vram_mb"] = data.get("vram_mb")
                     patch["peak_vram_mb"] = data.get("peak_vram_mb")
+                    patch["iter_per_sec"] = data.get("iter_per_sec")
+                    patch["res_scale"] = data.get("res_scale")
+                if data.get("event") == "checkpoint":
+                    patch["last_checkpoint_step"] = data.get("step")
+                    patch["last_checkpoint_path"] = data.get("path")
+                if "duration_sec" in data and stage:
+                    patch[f"stage_duration_{stage}"] = data["duration_sec"]
 
             if stage or patch or stage_updates:
                 self.store.update_run(

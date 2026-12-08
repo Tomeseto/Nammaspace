@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -102,14 +103,28 @@ class SplatExporter(AssetExporter):
 
         canonical_ply = export_dir / "model.ply"
         if raw_ply.resolve() != canonical_ply.resolve():
-            shutil.copy2(raw_ply, canonical_ply)
+            if config.cleanup_intermediates:
+                canonical_ply.unlink(missing_ok=True)
+                try:
+                    os.link(raw_ply, canonical_ply)
+                except OSError:
+                    shutil.copy2(raw_ply, canonical_ply)
+            else:
+                shutil.copy2(raw_ply, canonical_ply)
         exported["ply"] = str(canonical_ply.resolve())
 
         comp_src = raw_ply.parent / "model.compressed.ply"
         if "ply_compressed" in config.export_formats and comp_src.is_file():
             comp_dst = export_dir / "model.compressed.ply"
             if comp_src.resolve() != comp_dst.resolve():
-                shutil.copy2(comp_src, comp_dst)
+                if config.cleanup_intermediates:
+                    comp_dst.unlink(missing_ok=True)
+                    try:
+                        os.link(comp_src, comp_dst)
+                    except OSError:
+                        shutil.copy2(comp_src, comp_dst)
+                else:
+                    shutil.copy2(comp_src, comp_dst)
             exported["ply_compressed"] = str(comp_dst.resolve())
 
         st_bin = settings.tools.splat_transform_bin

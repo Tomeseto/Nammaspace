@@ -4,82 +4,123 @@ import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
 import cv2
 import numpy as np
 
+from ..config.hardware import get_cached_resource_budget
 from ..config.settings import AppSettings, PipelineConfig
-from ..core.contracts import CameraIntrinsics, ReconstructionDataset, StageName, StageResult, TrainingMetrics
+from ..core.contracts import CameraIntrinsics, FrameRecord, ReconstructionDataset, StageName, StageResult, TrainingMetrics
 from ..core.interfaces import GaussianTrainer, ProgressCallback
 from ..core.logging_utils import RunLogger
 from ..core.transforms import scale_intrinsics
+
+
+def _prepare_single_view(
+    frame: FrameRecord,
+    cameras: dict[int, CameraIntrinsics],
+    working_cameras: dict[int, CameraIntrinsics],
+    train_images_dir: Path,
+    max_edge: int,
+    jpeg_quality: int,
+) -> tuple[str, dict[str, Any]] | None:
+    src_path = Path(frame.source_image_path)
+    cam_map = cameras
+    if not src_path.is_file() or frame.camera_id not in cam_map:
+        src_path = Path(frame.working_image_path or frame.source_image_path)
+        cam_map = working_cameras or cameras
+
+    if frame.camera_id is None or frame.camera_id not in cam_map:
+        return None
+    cam: CameraIntrinsics = cam_map[frame.camera_id]
+    img = cv2.imread(str(src_path), cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    if cam.width != w or cam.height != h:
+        cam = scale_intrinsics(cam, w, h)
+
+    # Undistort into exact pinhole frame when radial/tangential distortion is non-zero
+    dist = cam.distortion_params
+    if dist and any(abs(float(d)) > 1e-7 for d in dist):
+        K_mat = np.array([[cam.fx, 0.0, cam.cx], [0.0, cam.fy, cam.cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        dist_4 = np.zeros(4, dtype=np.float64)
+        for idx, val in enumerate(dist[:4]):
+            dist_4[idx] = float(val)
+        img = cv2.undistort(img, K_mat, dist_4, None, K_mat)
+
+    cur_max = max(w, h)
+    if cur_max > max_edge:
+        scale = max_edge / float(cur_max)
+        tw = max(16, int(round(w * scale)) & ~1)
+        th = max(16, int(round(h * scale)) & ~1)
+        img = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
+        cam = scale_intrinsics(cam, tw, th)
+
+    out_img = train_images_dir / f"{frame.frame_id}.jpg"
+    cv2.imwrite(str(out_img), img, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
+
+    view_entry = {
+        "frame_id": frame.frame_id,
+        "image_path": str(out_img.resolve()),
+        "width": cam.width,
+        "height": cam.height,
+        "fx": cam.fx,
+        "fy": cam.fy,
+        "cx": cam.cx,
+        "cy": cam.cy,
+        "world_to_cam": frame.pose.world_to_cam,
+    }
+    return frame.split, view_entry
 
 
 def _prepare_training_views(
     dataset: ReconstructionDataset,
     train_images_dir: Path,
     max_edge: int,
+    jpeg_quality: int = 95,
+    max_workers: int = 8,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Prepare undistorted, resolution-capped training & validation views with exact scaled intrinsics."""
+    """Prepare undistorted, resolution-capped training & validation views with exact scaled intrinsics in parallel."""
     train_images_dir.mkdir(parents=True, exist_ok=True)
+    eligible = [
+        frame
+        for frame in dataset.frames
+        if frame.split != "unselected"
+        and frame.pose is not None
+        and frame.pose.registered
+        and frame.pose.world_to_cam is not None
+        and frame.camera_id is not None
+    ]
+    if not eligible:
+        return [], []
+
     train_views: list[dict[str, Any]] = []
     val_views: list[dict[str, Any]] = []
 
-    for frame in dataset.frames:
-        if frame.split == "unselected" or not frame.pose or not frame.pose.registered or frame.pose.world_to_cam is None:
+    with ThreadPoolExecutor(max_workers=max(1, min(len(eligible), max_workers))) as pool:
+        results = list(
+            pool.map(
+                lambda f: _prepare_single_view(
+                    f,
+                    dataset.cameras,
+                    dataset.working_cameras,
+                    train_images_dir,
+                    max_edge,
+                    jpeg_quality,
+                ),
+                eligible,
+            )
+        )
+
+    for res in results:
+        if res is None:
             continue
-        if frame.camera_id is None:
-            continue
-
-        # Prefer high-res source image when available, otherwise working image
-        src_path = Path(frame.source_image_path)
-        cam_map = dataset.cameras
-        if not src_path.is_file() or frame.camera_id not in cam_map:
-            src_path = Path(frame.working_image_path or frame.source_image_path)
-            cam_map = dataset.working_cameras or dataset.cameras
-
-        cam: CameraIntrinsics = cam_map[frame.camera_id]
-        img = cv2.imread(str(src_path), cv2.IMREAD_COLOR)
-        if img is None:
-            continue
-        h, w = img.shape[:2]
-        if cam.width != w or cam.height != h:
-            cam = scale_intrinsics(cam, w, h)
-
-        # Undistort into exact pinhole frame when radial/tangential distortion is non-zero
-        dist = cam.distortion_params
-        if dist and any(abs(float(d)) > 1e-7 for d in dist):
-            K_mat = np.array([[cam.fx, 0.0, cam.cx], [0.0, cam.fy, cam.cy], [0.0, 0.0, 1.0]], dtype=np.float64)
-            dist_4 = np.zeros(4, dtype=np.float64)
-            for idx, val in enumerate(dist[:4]):
-                dist_4[idx] = float(val)
-            img = cv2.undistort(img, K_mat, dist_4, None, K_mat)
-
-        cur_max = max(w, h)
-        if cur_max > max_edge:
-            scale = max_edge / float(cur_max)
-            tw = max(16, int(round(w * scale)) & ~1)
-            th = max(16, int(round(h * scale)) & ~1)
-            img = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
-            cam = scale_intrinsics(cam, tw, th)
-
-        out_img = train_images_dir / f"{frame.frame_id}.jpg"
-        cv2.imwrite(str(out_img), img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-
-        view_entry = {
-            "frame_id": frame.frame_id,
-            "image_path": str(out_img.resolve()),
-            "width": cam.width,
-            "height": cam.height,
-            "fx": cam.fx,
-            "fy": cam.fy,
-            "cx": cam.cx,
-            "cy": cam.cy,
-            "world_to_cam": frame.pose.world_to_cam,
-        }
-        if frame.split == "val":
+        split, view_entry = res
+        if split == "val":
             val_views.append(view_entry)
         else:
             train_views.append(view_entry)
@@ -114,15 +155,24 @@ class GsplatTrainer(GaussianTrainer):
         if cancel_file.exists():
             cancel_file.unlink()
 
+        budget = get_cached_resource_budget()
+        io_workers = config.cpu_threads or budget.cpu_workers_io
         worker_script = Path(__file__).resolve().parent / "gsplat_worker.py"
         resolution = config.training_resolution
         max_gaussians = config.max_gaussians
         attempts = 2 if config.oom_auto_retry else 1
+        fallbacks: list[str] = []
 
         last_error = ""
         for attempt in range(attempts):
             train_images_dir = output_dir / f"prepared_views_{resolution}"
-            train_views, val_views = _prepare_training_views(dataset, train_images_dir, resolution)
+            train_views, val_views = _prepare_training_views(
+                dataset,
+                train_images_dir,
+                resolution,
+                jpeg_quality=config.jpeg_quality,
+                max_workers=io_workers,
+            )
             if not train_views:
                 raise RuntimeError("No registered training views available for Gaussian Splatting.")
 
@@ -140,7 +190,16 @@ class GsplatTrainer(GaussianTrainer):
                 "antialiased": config.antialiased,
                 "sh_degree": config.sh_degree,
                 "checkpoint_every": config.checkpoint_every,
+                "keep_last_checkpoints": config.keep_last_checkpoints,
+                "cleanup_intermediates": config.cleanup_intermediates,
                 "vram_limit_gb": config.vram_limit_gb,
+                "ram_budget_gb": budget.ram_budget_gb,
+                "image_cache_mode": config.image_cache_mode,
+                "enable_tf32": config.enable_tf32,
+                "packed": config.packed,
+                "progressive_resolution": config.progressive_resolution,
+                "progressive_schedule": config.progressive_schedule,
+                "io_workers": io_workers,
                 "train_views": train_views,
                 "val_views": val_views,
             }
@@ -183,12 +242,18 @@ class GsplatTrainer(GaussianTrainer):
                     last_error = str(ev.get("message", "CUDA out of memory"))
                     if ev.get("checkpoint"):
                         resume_checkpoint = Path(ev["checkpoint"])
+                elif ev_type == "warning" and ev.get("fallback"):
+                    fallbacks.append(str(ev["fallback"]))
                 if on_progress:
                     on_progress("gaussian_train", ev)
 
             rc = proc.wait()
             if rc == 0:
+                if config.cleanup_intermediates and train_images_dir.is_dir():
+                    import shutil
+                    shutil.rmtree(train_images_dir, ignore_errors=True)
                 summary = json.loads((output_dir / "training_summary.json").read_text(encoding="utf-8"))
+                merged_fallbacks = list(dict.fromkeys([*fallbacks, *summary.get("fallbacks", [])]))
                 return TrainingMetrics(
                     trainer=summary["trainer"],
                     strategy=summary["strategy"],
@@ -200,23 +265,34 @@ class GsplatTrainer(GaussianTrainer):
                     num_gaussians=summary["num_gaussians"],
                     peak_vram_mb=summary["peak_vram_mb"],
                     duration_sec=summary["duration_sec"],
+                    iter_per_sec=summary.get("iter_per_sec"),
+                    image_cache_mode=summary.get("image_cache_mode"),
                     resumed_from_checkpoint=summary.get("resumed_from_checkpoint"),
                     checkpoints=summary.get("checkpoints", []),
                     oom_events=summary.get("oom_events", 0) + attempt,
+                    fallbacks=merged_fallbacks,
                     raw_ply_path=summary["raw_ply_path"],
                     history=summary.get("history", []),
                 )
             if rc == 3:
                 raise InterruptedError("Gaussian Splatting training cancelled by user (checkpoint saved).")
             if (rc == 4 or oom_hit) and attempt + 1 < attempts:
+                prev_res, prev_gauss = resolution, max_gaussians
                 resolution = max(512, int(resolution * 0.75) & ~1)
                 max_gaussians = max(200_000, int(max_gaussians * 0.7))
+                fb_msg = (
+                    f"CUDA OOM fallback: lowered training_resolution from {prev_res}px to {resolution}px "
+                    f"and max_gaussians from {prev_gauss:,} to {max_gaussians:,} "
+                    "(reduces fine spatial detail and Gaussian capacity)."
+                )
+                fallbacks.append(fb_msg)
                 if on_progress:
                     on_progress(
                         "gaussian_train",
                         {
                             "event": "warning",
-                            "message": f"CUDA OOM encountered; retrying at {resolution} px and max_gaussians={max_gaussians}",
+                            "fallback": fb_msg,
+                            "message": fb_msg,
                         },
                     )
                 continue
@@ -246,8 +322,10 @@ def run_gaussian_training_stage(
         if logger:
             ev_type = payload.get("event")
             if ev_type == "progress":
+                ips = payload.get("iter_per_sec")
+                ips_str = f" {ips:.1f}it/s" if isinstance(ips, (int, float)) else ""
                 logger.emit(
-                    f"Iter {payload.get('step')}/{payload.get('iterations')} | "
+                    f"Iter {payload.get('step')}/{payload.get('iterations')}{ips_str} | "
                     f"loss={payload.get('loss')} psnr={payload.get('train_psnr')}dB | "
                     f"splats={payload.get('num_gaussians')} | vram={payload.get('vram_mb')}MB",
                     stage=StageName.GAUSSIAN_TRAIN.value,
@@ -277,4 +355,5 @@ def run_gaussian_training_stage(
         status="completed",
         duration_sec=dur,
         outputs=metrics.model_dump(exclude={"history"}),
+        warnings=list(metrics.fallbacks),
     )

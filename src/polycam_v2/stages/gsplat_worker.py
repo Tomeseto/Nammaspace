@@ -2,6 +2,7 @@
 
 Executed by GsplatTrainer via subprocess using JSON configuration and JSON-lines stdout IPC.
 Supports DefaultStrategy, AbsGS (absgrad=True), Mip-Splatting (antialiased=True), MCMCStrategy,
+3-tier image caching (gpu_uint8 / cpu_pinned / disk), TF32, progressive training resolution,
 checkpoint save/resume, VRAM monitoring, OOM recovery, and held-out PSNR/SSIM/LPIPS evaluation.
 """
 from __future__ import annotations
@@ -12,6 +13,7 @@ import math
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -80,7 +82,9 @@ def psnr_score(img1: torch.Tensor, img2: torch.Tensor) -> float:
 def load_init_ply(ply_path: Path) -> tuple[np.ndarray, np.ndarray]:
     ply = PlyData.read(str(ply_path))
     v = ply["vertex"]
-    xyz = np.column_stack([np.asarray(v["x"], dtype=np.float32), np.asarray(v["y"], dtype=np.float32), np.asarray(v["z"], dtype=np.float32)])
+    xyz = np.column_stack(
+        [np.asarray(v["x"], dtype=np.float32), np.asarray(v["y"], dtype=np.float32), np.asarray(v["z"], dtype=np.float32)]
+    )
     if "red" in v.data.dtype.names:
         rgb = np.column_stack([np.asarray(v["red"]), np.asarray(v["green"]), np.asarray(v["blue"])]).astype(np.float32) / 255.0
     else:
@@ -94,22 +98,80 @@ def compute_initial_scales(xyz: np.ndarray) -> np.ndarray:
         return np.full((n, 3), math.log(0.05), dtype=np.float32)
     tree = cKDTree(xyz)
     dists, _ = tree.query(xyz, k=min(4, n))
-    # Skip self-distance at index 0
     mean_d2 = np.mean(np.square(dists[:, 1:]), axis=1)
     radii = np.sqrt(np.clip(mean_d2, 1e-7, 1.0))
     log_scales = np.log(radii).astype(np.float32)
     return np.repeat(log_scales[:, None], 3, axis=1)
 
 
-def load_views(views_cfg: list[dict], device: torch.device) -> list[dict]:
+def _decode_view_u8(item: dict) -> tuple[dict, np.ndarray]:
+    with Image.open(item["image_path"]) as im:
+        rgb_im = im.convert("RGB")
+        arr = np.asarray(rgb_im, dtype=np.uint8)
+    return item, np.ascontiguousarray(arr)
+
+
+def load_views(
+    views_cfg: list[dict],
+    device: torch.device,
+    cache_mode: str = "auto",
+    ram_budget_gb: float = 32.0,
+    io_workers: int = 8,
+) -> tuple[list[dict], str]:
+    """Load views with 3-tier uint8 caching: gpu_uint8, cpu_pinned, or disk."""
+    if not views_cfg:
+        return [], "disk"
+
+    est_bytes = sum(int(v["width"]) * int(v["height"]) * 3 for v in views_cfg)
+    free_vram, _ = torch.cuda.mem_get_info(device)
+    ram_budget_bytes = max(2.0, ram_budget_gb) * (1024.0 ** 3)
+
+    resolved_mode = cache_mode
+    if resolved_mode == "auto":
+        # Keep uint8 image cache <= 28% of free VRAM (max 6 GB) for gpu_uint8; else cpu_pinned
+        if est_bytes <= min(free_vram * 0.28, 6.0 * (1024.0 ** 3)):
+            resolved_mode = "gpu_uint8"
+        elif est_bytes <= ram_budget_bytes * 0.65:
+            resolved_mode = "cpu_pinned"
+        else:
+            resolved_mode = "disk"
+
     views: list[dict] = []
-    for item in views_cfg:
-        with Image.open(item["image_path"]) as im:
-            rgb_im = im.convert("RGB")
-            w, h = rgb_im.size
-            arr = np.asarray(rgb_im, dtype=np.float32) / 255.0
-        # Keep image tensors in CPU RAM; move one view at a time to GPU to protect 6 GB VRAM
-        img_tensor = torch.from_numpy(arr).contiguous()  # [H, W, 3]
+    if resolved_mode == "disk":
+        for item in views_cfg:
+            viewmat = torch.tensor(item["world_to_cam"], dtype=torch.float32, device=device).unsqueeze(0)
+            K = torch.tensor(
+                [[item["fx"], 0.0, item["cx"]], [0.0, item["fy"], item["cy"]], [0.0, 0.0, 1.0]],
+                dtype=torch.float32,
+                device=device,
+            ).unsqueeze(0)
+            views.append(
+                {
+                    "frame_id": item["frame_id"],
+                    "image_path": item["image_path"],
+                    "width": int(item["width"]),
+                    "height": int(item["height"]),
+                    "fx": float(item["fx"]),
+                    "fy": float(item["fy"]),
+                    "cx": float(item["cx"]),
+                    "cy": float(item["cy"]),
+                    "viewmat": viewmat,
+                    "K": K,
+                    "cache_mode": "disk",
+                }
+            )
+        return views, "disk"
+
+    with ThreadPoolExecutor(max_workers=max(1, min(len(views_cfg), io_workers))) as pool:
+        decoded = list(pool.map(_decode_view_u8, views_cfg))
+
+    for item, arr in decoded:
+        h, w = arr.shape[:2]
+        t_u8 = torch.from_numpy(arr)
+        if resolved_mode == "gpu_uint8":
+            img_u8 = t_u8.to(device=device)
+        else:
+            img_u8 = t_u8.pin_memory()
         viewmat = torch.tensor(item["world_to_cam"], dtype=torch.float32, device=device).unsqueeze(0)
         K = torch.tensor(
             [[item["fx"], 0.0, item["cx"]], [0.0, item["fy"], item["cy"]], [0.0, 0.0, 1.0]],
@@ -119,14 +181,58 @@ def load_views(views_cfg: list[dict], device: torch.device) -> list[dict]:
         views.append(
             {
                 "frame_id": item["frame_id"],
-                "image_cpu": img_tensor,
+                "image_path": item["image_path"],
+                "image_u8": img_u8,
                 "width": int(w),
                 "height": int(h),
+                "fx": float(item["fx"]),
+                "fy": float(item["fy"]),
+                "cx": float(item["cx"]),
+                "cy": float(item["cy"]),
                 "viewmat": viewmat,
                 "K": K,
+                "cache_mode": resolved_mode,
             }
         )
-    return views
+    return views, resolved_mode
+
+
+def _fetch_view_float_gpu(view: dict, device: torch.device) -> torch.Tensor:
+    mode = view.get("cache_mode", "disk")
+    if mode == "gpu_uint8":
+        return view["image_u8"].to(dtype=torch.float32).mul_(1.0 / 255.0)
+    if mode == "cpu_pinned":
+        return view["image_u8"].to(device=device, non_blocking=True).to(dtype=torch.float32).mul_(1.0 / 255.0)
+    with Image.open(view["image_path"]) as im:
+        arr = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+    return torch.from_numpy(np.ascontiguousarray(arr)).to(device=device)
+
+
+def _apply_resolution_scale(
+    gt: torch.Tensor,
+    view: dict,
+    scale_factor: float,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+    """Downsample GT image and scale camera intrinsics identically for progressive resolution training."""
+    w, h = view["width"], view["height"]
+    if scale_factor >= 0.999:
+        return gt, view["K"], w, h
+    tw = max(16, int(round(w * scale_factor)) & ~1)
+    th = max(16, int(round(h * scale_factor)) & ~1)
+    if tw >= w and th >= h:
+        return gt, view["K"], w, h
+
+    sx = tw / float(w)
+    sy = th / float(h)
+    gt_bchw = gt.permute(2, 0, 1).unsqueeze(0)
+    gt_scaled = F.interpolate(gt_bchw, size=(th, tw), mode="area").squeeze(0).permute(1, 2, 0).contiguous()
+    K_scaled = torch.tensor(
+        [[view["fx"] * sx, 0.0, view["cx"] * sx], [0.0, view["fy"] * sy, view["cy"] * sy], [0.0, 0.0, 1.0]],
+        dtype=torch.float32,
+        device=device,
+    ).unsqueeze(0)
+    return gt_scaled, K_scaled, tw, th
 
 
 def compute_scene_scale(views: list[dict]) -> float:
@@ -139,9 +245,10 @@ def compute_scene_scale(views: list[dict]) -> float:
     if len(centers) < 2:
         return 1.0
     c = np.stack(centers, axis=0)
-    center = np.mean(c, axis=0)
+    center = np.median(c, axis=0)
     dist = np.linalg.norm(c - center, axis=1)
-    return max(0.25, float(np.max(dist) * 1.1))
+    # Use 90th percentile so a few SfM outlier cameras cannot blow up means_lr
+    return max(0.25, float(np.percentile(dist, 90) * 1.1))
 
 
 def create_params_and_optimizers(
@@ -278,7 +385,7 @@ def evaluate_views(
     colors = torch.cat([params["sh0"], params["shN"]], dim=1)
 
     for idx, view in enumerate(views):
-        gt = view["image_cpu"].to(device=device, non_blocking=False)
+        gt = _fetch_view_float_gpu(view, device)
         renders, _, _ = gsplat.rasterization(
             means=means,
             quats=quats,
@@ -356,8 +463,24 @@ def main() -> int:
     _ = torch.empty(1, device=device)
     torch.cuda.reset_peak_memory_stats(device)
 
-    train_views = load_views(cfg["train_views"], device)
-    val_views = load_views(cfg.get("val_views", []), device)
+    enable_tf32 = bool(cfg.get("enable_tf32", True))
+    if enable_tf32:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
+    cache_mode = str(cfg.get("image_cache_mode", "auto"))
+    ram_budget_gb = float(cfg.get("ram_budget_gb", 32.0))
+    io_workers = int(cfg.get("io_workers", 8))
+
+    train_views, active_cache_mode = load_views(
+        cfg["train_views"], device, cache_mode=cache_mode, ram_budget_gb=ram_budget_gb, io_workers=io_workers
+    )
+    # Keep val_views in CPU pinned or disk so they don't occupy training VRAM
+    val_cache_pref = "cpu_pinned" if active_cache_mode in ("gpu_uint8", "cpu_pinned") else "disk"
+    val_views, _ = load_views(
+        cfg.get("val_views", []), device, cache_mode=val_cache_pref, ram_budget_gb=ram_budget_gb, io_workers=io_workers
+    )
     if not train_views:
         emit("error", message="No training views provided to gsplat worker.")
         return 2
@@ -375,8 +498,17 @@ def main() -> int:
     strategy_name = cfg.get("strategy", "default")
     absgrad = bool(cfg.get("absgrad", False))
     antialiased = bool(cfg.get("antialiased", True))
+    packed = bool(cfg.get("packed", True))
+    progressive_res = bool(cfg.get("progressive_resolution", False))
+    progressive_sched = [float(s) for s in cfg.get("progressive_schedule", [0.5, 0.75, 1.0]) if float(s) > 0]
+    if not progressive_sched:
+        progressive_sched = [1.0]
     checkpoint_every = int(cfg.get("checkpoint_every", 1000))
+    keep_last_checkpoints = max(1, int(cfg.get("keep_last_checkpoints", 3)))
+    cleanup_intermediates = bool(cfg.get("cleanup_intermediates", False))
     vram_limit_mb = float(cfg.get("vram_limit_gb", 5.4)) * 1024.0
+    _, total_vram_bytes = torch.cuda.mem_get_info(device)
+    vram_total_mb = round(total_vram_bytes / (1024.0 * 1024.0), 1)
     output_dir = Path(cfg["output_dir"])
     ckpt_dir = Path(cfg["checkpoints_dir"])
     cancel_file = Path(cfg["cancel_file"]) if cfg.get("cancel_file") else None
@@ -386,6 +518,7 @@ def main() -> int:
 
     start_step = 0
     history: list[dict] = []
+    fallbacks: list[str] = []
     resumed_path: str | None = None
     if resume_ckpt and resume_ckpt.is_file():
         ckpt = torch.load(resume_ckpt, map_location=device, weights_only=False)
@@ -408,7 +541,7 @@ def main() -> int:
         resumed_path = str(resume_ckpt)
         emit("log", message=f"Resumed checkpoint at iteration {start_step}/{iterations} ({len(params['means'])} splats)")
 
-    refine_stop = max(100, int(iterations * 0.72))
+    refine_stop = min(max(100, int(iterations * 0.72)), 45000)
     if strategy_name == "mcmc":
         strategy = MCMCStrategy(
             cap_max=max_gaussians,
@@ -447,21 +580,43 @@ def main() -> int:
         strategy=strategy_name,
         absgrad=absgrad,
         antialiased=antialiased,
+        packed=packed,
+        enable_tf32=enable_tf32,
+        image_cache_mode=active_cache_mode,
+        progressive_resolution=progressive_res,
+        vram_limit_mb=round(vram_limit_mb, 1),
+        vram_total_mb=vram_total_mb,
         scene_scale=round(scene_scale, 4),
     )
 
     t0 = time.perf_counter()
+    last_log_t = t0
+    last_log_step = start_step
     checkpoints: list[str] = []
     oom_events = 0
     final_loss = 0.0
     final_l1 = 0.0
     final_ssim = 0.0
-    log_every = max(25, min(250, iterations // 20))
+    log_every = max(25, min(500, iterations // 20))
     rng = np.random.default_rng(int(cfg.get("seed", 42)) + start_step)
 
     order = rng.permutation(len(train_views))
     order_pos = 0
     step = start_step
+    vram_guard_triggered = False
+
+    def _resolution_scale_for_step(cur_step: int) -> float:
+        if not progressive_res or len(progressive_sched) <= 1:
+            return 1.0
+        progress = cur_step / max(iterations, 1)
+        if len(progressive_sched) == 3:
+            if progress < 0.25:
+                return progressive_sched[0]
+            if progress < 0.55:
+                return progressive_sched[1]
+            return progressive_sched[2]
+        idx = min(len(progressive_sched) - 1, int(progress * len(progressive_sched)))
+        return progressive_sched[idx]
 
     try:
         for step in range(start_step, iterations):
@@ -478,14 +633,16 @@ def main() -> int:
             view = train_views[int(order[order_pos])]
             order_pos += 1
 
-            # Exponential LR decay for means
             t_ratio = min(1.0, step / max(iterations, 1))
             means_lr = base_means_lr * ((final_means_lr / max(base_means_lr, 1e-12)) ** t_ratio)
             optimizers["means"].param_groups[0]["lr"] = means_lr
 
             active_sh = min(sh_degree, step // 1000)
+            res_scale = _resolution_scale_for_step(step)
 
-            gt = view["image_cpu"].to(device=device, non_blocking=False)
+            gt_full = _fetch_view_float_gpu(view, device)
+            gt, K_use, w_use, h_use = _apply_resolution_scale(gt_full, view, res_scale, device)
+
             renders, _, info = gsplat.rasterization(
                 means=params["means"],
                 quats=params["quats"],
@@ -493,11 +650,11 @@ def main() -> int:
                 opacities=torch.sigmoid(params["opacities"]),
                 colors=torch.cat([params["sh0"], params["shN"]], dim=1),
                 viewmats=view["viewmat"],
-                Ks=view["K"],
-                width=view["width"],
-                height=view["height"],
+                Ks=K_use,
+                width=w_use,
+                height=h_use,
                 sh_degree=active_sh,
-                packed=True,
+                packed=packed,
                 absgrad=absgrad if strategy_name == "default" else False,
                 rasterize_mode=raster_mode,
             )
@@ -523,13 +680,19 @@ def main() -> int:
             else:
                 if len(params["means"]) >= max_gaussians:
                     strategy.refine_stop_iter = min(strategy.refine_stop_iter, step)
-                strategy.step_post_backward(params, optimizers, strategy_state, step, info, packed=True)
+                strategy.step_post_backward(params, optimizers, strategy_state, step, info, packed=packed)
 
             final_loss = float(loss.item())
             final_l1 = float(l1.item())
             final_ssim = float(ssim_val.item())
 
             if (step + 1) % log_every == 0 or step == iterations - 1:
+                now = time.perf_counter()
+                dt_win = max(1e-4, now - last_log_t)
+                iter_per_sec = ((step + 1) - last_log_step) / dt_win
+                last_log_t = now
+                last_log_step = step + 1
+
                 vram_mb = float(torch.cuda.memory_allocated(device) / (1024.0 * 1024.0))
                 peak_mb = float(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0))
                 train_psnr = psnr_score(torch.clamp(pred_bchw.detach(), 0.0, 1.0), gt_bchw)
@@ -543,18 +706,32 @@ def main() -> int:
                     "num_gaussians": int(len(params["means"])),
                     "vram_mb": round(vram_mb, 1),
                     "peak_vram_mb": round(peak_mb, 1),
-                    "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    "vram_total_mb": vram_total_mb,
+                    "iter_per_sec": round(iter_per_sec, 2),
+                    "res_scale": round(res_scale, 2),
+                    "elapsed_sec": round(now - t0, 2),
                 }
                 history.append(rec)
                 emit("progress", **rec)
-                if peak_mb > vram_limit_mb and strategy_name == "default":
+                if peak_mb > vram_limit_mb and strategy_name == "default" and not vram_guard_triggered:
+                    vram_guard_triggered = True
                     strategy.refine_stop_iter = min(strategy.refine_stop_iter, step)
-                    emit("warning", message=f"Peak VRAM {peak_mb:.0f} MB exceeded guard {vram_limit_mb:.0f} MB; halting densification.")
+                    fb = (
+                        f"Peak VRAM {peak_mb:.0f} MB exceeded guard {vram_limit_mb:.0f} MB at step {step + 1}; "
+                        f"halted densification at {len(params['means']):,} Gaussians (may limit fine geometric detail)."
+                    )
+                    fallbacks.append(fb)
+                    emit("warning", fallback=fb, message=fb)
 
             if checkpoint_every > 0 and (step + 1) % checkpoint_every == 0 and (step + 1) < iterations:
                 ckpt_file = ckpt_dir / f"ckpt_step_{step + 1:06d}.pt"
                 save_checkpoint(ckpt_file, step + 1, params, optimizers, strategy_state, history)
                 checkpoints.append(str(ckpt_file))
+                # Rolling checkpoint retention to prevent multi-GB accumulation
+                step_ckpts = sorted(ckpt_dir.glob("ckpt_step_*.pt"))
+                while len(step_ckpts) > keep_last_checkpoints:
+                    old = step_ckpts.pop(0)
+                    old.unlink(missing_ok=True)
                 emit("checkpoint", step=step + 1, path=str(ckpt_file))
 
     except torch.cuda.OutOfMemoryError as oom_exc:
@@ -569,13 +746,19 @@ def main() -> int:
         emit("oom", step=step, message=str(oom_exc), checkpoint=str(ckpt_file) if ckpt_file.exists() else None)
         return 4
 
-    final_ckpt = ckpt_dir / f"ckpt_final_{iterations:06d}.pt"
-    save_checkpoint(final_ckpt, iterations, params, optimizers, strategy_state, history)
-    checkpoints.append(str(final_ckpt))
-
     raw_ply = output_dir / "raw_splats.ply"
     compressed_ply = output_dir / "model.compressed.ply"
     export_model_formats(params, raw_ply, compressed_ply)
+
+    if cleanup_intermediates:
+        # Remove intermediate optimizer checkpoints once final PLYs are safely exported
+        for ck in ckpt_dir.glob("ckpt_*.pt"):
+            ck.unlink(missing_ok=True)
+        checkpoints = []
+    else:
+        final_ckpt = ckpt_dir / f"ckpt_final_{iterations:06d}.pt"
+        save_checkpoint(final_ckpt, iterations, params, optimizers, strategy_state, history)
+        checkpoints.append(str(final_ckpt))
 
     eval_views = val_views if val_views else train_views[: min(8, len(train_views))]
     eval_split = "val" if val_views else "train_fallback"
@@ -591,6 +774,7 @@ def main() -> int:
 
     peak_vram_mb = float(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0))
     duration_sec = time.perf_counter() - t0
+    overall_ips = (iterations - start_step) / max(duration_sec, 1e-4)
     summary = {
         "trainer": "gsplat",
         "strategy": strategy_name,
@@ -602,9 +786,12 @@ def main() -> int:
         "num_gaussians": int(len(params["means"])),
         "peak_vram_mb": round(peak_vram_mb, 2),
         "duration_sec": round(duration_sec, 3),
+        "iter_per_sec": round(overall_ips, 2),
+        "image_cache_mode": active_cache_mode,
         "resumed_from_checkpoint": resumed_path,
         "checkpoints": checkpoints,
         "oom_events": oom_events,
+        "fallbacks": fallbacks,
         "raw_ply_path": str(raw_ply.resolve()),
         "compressed_ply_path": str(compressed_ply.resolve()),
         "history": history,

@@ -68,7 +68,8 @@ class Open3DMeshGenerator(MeshGenerator):
         if dense_ply and dense_ply.is_file():
             pcd = o3d.io.read_point_cloud(str(dense_ply))
         else:
-            xyz, rgb = _load_filtered_splat_points(splat_ply)
+            max_pts = 1_200_000 if config.poisson_depth >= 9 else 350_000
+            xyz, rgb = _load_filtered_splat_points(splat_ply, max_points=max_pts)
             if len(xyz) < 100 and dataset.sparse_points.ply_path and Path(dataset.sparse_points.ply_path).is_file():
                 pcd = o3d.io.read_point_cloud(dataset.sparse_points.ply_path)
             else:

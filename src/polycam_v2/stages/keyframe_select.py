@@ -65,7 +65,7 @@ class QualityAwareKeyframeSelector(FrameSelector):
             return chosen
 
         # Divide timeline into `target` temporal windows and pick the sharpest/well-exposed frame per window
-        # while avoiding picking stationary near-duplicates back-to-back.
+        # while avoiding near-duplicates and preferring healthy viewpoint motion + visual overlap.
         edges = np.linspace(0, len(candidates), target + 1, dtype=int)
         chosen: list[FrameRecord] = []
         for w_idx in range(target):
@@ -73,13 +73,23 @@ class QualityAwareKeyframeSelector(FrameSelector):
             if end <= start:
                 continue
             window = candidates[start:end]
-            best = max(
-                window,
-                key=lambda f: (
-                    (f.quality.quality_score if f.quality else 0.0)
-                    * (1.0 if (f.quality is None or f.quality.duplicate_score < 0.92) else 0.4)
-                ),
-            )
+
+            def _score_candidate(f: FrameRecord) -> float:
+                q = f.quality
+                if q is None:
+                    return 0.0
+                dup_factor = 1.0 if q.duplicate_score < 0.92 else 0.4
+                # Reward viewpoint diversity when moving smoothly without excessive blur; penalize stagnant pauses
+                if q.optical_flow_px < 0.8 and q.duplicate_score > 0.85:
+                    motion_factor = 0.65
+                elif 1.5 <= q.optical_flow_px <= 28.0:
+                    motion_factor = 1.1
+                else:
+                    motion_factor = 1.0
+                overlap_factor = 1.05 if q.overlap_score >= 0.3 else 0.85
+                return q.quality_score * dup_factor * motion_factor * overlap_factor
+
+            best = max(window, key=_score_candidate)
             if chosen and chosen[-1].frame_id == best.frame_id:
                 continue
             chosen.append(best)

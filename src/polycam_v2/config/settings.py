@@ -6,7 +6,15 @@ import shutil
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from .hardware import (
+    HardwareProfile,
+    ResourceBudget,
+    compute_resource_budget,
+    default_vram_limit_gb,
+    detect_hardware_profile,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -92,9 +100,13 @@ class PipelineConfig(BaseModel):
 
     preset: str = "balanced"
     target_fps: float = Field(default=2.5, gt=0.05, le=60.0)
-    max_frames: int = Field(default=150, ge=8, le=2000)
+    max_frames: int = Field(default=150, ge=8, le=5000)
+    max_candidate_frames: int | None = Field(default=None, ge=30, le=15000)
     extract_full_res: bool = True
     working_max_edge: int = Field(default=1280, ge=256, le=4096)
+    decode_mode: Literal["auto", "nvdec", "cpu"] = "auto"
+    cpu_threads: int | None = Field(default=None, ge=1, le=64)
+    jpeg_quality: int = Field(default=95, ge=75, le=100)
 
     # Frame selection
     frame_selector: Literal["uniform", "quality_aware"] = "quality_aware"
@@ -115,6 +127,11 @@ class PipelineConfig(BaseModel):
     camera_model: Literal["SIMPLE_RADIAL", "RADIAL", "OPENCV", "PINHOLE"] = "OPENCV"
     single_camera: bool = True
     colmap_use_gpu: bool = True
+    colmap_max_num_features: int = Field(default=8192, ge=1024, le=32768)
+    colmap_ba_use_gpu: bool = True
+    colmap_ba_global_max_iterations: int = Field(default=50, ge=10, le=200)
+    colmap_guided_matching: bool = False
+    reuse_sfm_cache: bool = True
     loop_closure_overlap: int = Field(default=12, ge=3, le=50)
     min_registered_ratio: float = Field(default=0.5, gt=0.0, le=1.0)
     max_reprojection_error_px: float = Field(default=2.5, gt=0.1, le=20.0)
@@ -122,20 +139,34 @@ class PipelineConfig(BaseModel):
     # Optional dense / depth
     enable_dense: bool = False
     depth_backend: Literal["none", "colmap_mvs"] = "none"
+    dense_max_image_size: int = Field(default=1600, ge=512, le=4096)
+    dense_max_views: int | None = Field(default=None, ge=16, le=2000)
+
+    # Storage budget & cleanup
+    copy_source_video: bool = True
+    storage_budget_gb: float | None = Field(default=None, ge=1.0, le=500.0)
+    cleanup_intermediates: bool = False
+    keep_last_checkpoints: int = Field(default=3, ge=1, le=50)
 
     # Gaussian training
     gaussian_trainer: Literal["gsplat"] = "gsplat"
     geometry_initializer: Literal["sparse_colmap", "dense_fused"] = "sparse_colmap"
-    training_resolution: int = Field(default=1024, ge=256, le=2560)
-    iterations: int = Field(default=7000, ge=100, le=100000)
-    max_gaussians: int = Field(default=900000, ge=1000, le=5000000)
+    max_init_points: int = Field(default=1_500_000, ge=10_000, le=6_000_000)
+    training_resolution: int = Field(default=1024, ge=256, le=4096)
+    iterations: int = Field(default=7000, ge=100, le=200000)
+    max_gaussians: int = Field(default=900000, ge=1000, le=12000000)
     strategy: Literal["default", "mcmc"] = "default"
     absgrad: bool = False
     antialiased: bool = True
     sh_degree: int = Field(default=1, ge=0, le=3)
     checkpoint_every: int = Field(default=1000, ge=100, le=20000)
-    vram_limit_gb: float = Field(default=5.4, ge=1.0, le=48.0)
+    vram_limit_gb: float = Field(default_factory=default_vram_limit_gb, ge=1.0, le=96.0)
     oom_auto_retry: bool = True
+    image_cache_mode: Literal["auto", "gpu_uint8", "cpu_pinned", "disk"] = "auto"
+    enable_tf32: bool = True
+    packed: bool = True
+    progressive_resolution: bool = False
+    progressive_schedule: list[float] = Field(default_factory=lambda: [0.5, 0.75, 1.0])
     seed: int = 42
 
     # Validation & splits
@@ -147,16 +178,30 @@ class PipelineConfig(BaseModel):
     )
     enable_mesh: bool = True
     mesh_method: Literal["open3d_poisson", "open3d_tsdf", "openmvs"] = "open3d_poisson"
-    poisson_depth: int = Field(default=8, ge=5, le=11)
+    poisson_depth: int = Field(default=8, ge=5, le=12)
 
     # Spatial partitioning (for future multi-block large scenes)
     spatial_block_size: float | None = None
     spatial_block_overlap: float = Field(default=0.25, ge=0.0, le=2.0)
 
+    @model_validator(mode="after")
+    def _enforce_storage_budget(self) -> "PipelineConfig":
+        if self.storage_budget_gb is not None and self.storage_budget_gb <= 12.0:
+            self.copy_source_video = False
+            self.cleanup_intermediates = True
+            self.keep_last_checkpoints = 1
+            if self.dense_max_views is None or self.dense_max_views > 180:
+                self.dense_max_views = 180
+            if self.dense_max_image_size > 960:
+                self.dense_max_image_size = 960
+        return self
+
 
 class AppSettings(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     tools: ToolPaths = Field(default_factory=ToolPaths)
+    hardware: HardwareProfile = Field(default_factory=detect_hardware_profile)
+    budget: ResourceBudget = Field(default_factory=compute_resource_budget)
     repo_root: Path = REPO_ROOT
 
 
@@ -172,8 +217,27 @@ def get_preset_config(preset_name: str = "balanced", **overrides: Any) -> Pipeli
     presets = load_presets()
     base: dict[str, Any] = {}
     if preset_name in presets:
-        base = {k: v for k, v in presets[preset_name].items() if k != "description"}
+        raw_preset = presets[preset_name]
+        base = {
+            k: v
+            for k, v in raw_preset.items()
+            if k not in ("description", "dynamic_hardware_scaling")
+        }
         base["preset"] = preset_name
+        if raw_preset.get("dynamic_hardware_scaling"):
+            budget = compute_resource_budget(detect_hardware_profile())
+            base.setdefault("vram_limit_gb", budget.vram_budget_gb)
+            base.setdefault("image_cache_mode", budget.recommended_image_cache_mode)
+            base.setdefault("cpu_threads", budget.cpu_workers_compute)
+            if budget.vram_budget_gb >= 16.0:
+                base["training_resolution"] = max(int(base.get("training_resolution", 2560)), 3840)
+                base["max_gaussians"] = max(int(base.get("max_gaussians", 6_000_000)), min(8_000_000, budget.max_safe_gaussians))
+            elif budget.vram_budget_gb >= 10.0:
+                base["training_resolution"] = min(int(base.get("training_resolution", 1920)), 2160)
+                base["max_gaussians"] = min(int(base.get("max_gaussians", 3_500_000)), 3_500_000)
+            else:
+                base["training_resolution"] = min(int(base.get("training_resolution", 1280)), 1280)
+                base["max_gaussians"] = min(int(base.get("max_gaussians", 1_400_000)), 1_400_000)
     for k, v in overrides.items():
         if v is not None:
             base[k] = v
@@ -304,4 +368,6 @@ def resolve_settings(storage_dir: Path | str | None = None) -> AppSettings:
     storage = StorageConfig(**storage_kwargs)
     storage.ensure_dirs()
     tools = _discover_tools(local_cfg)
-    return AppSettings(storage=storage, tools=tools)
+    hardware = detect_hardware_profile(storage.root_dir)
+    budget = compute_resource_budget(hardware)
+    return AppSettings(storage=storage, tools=tools, hardware=hardware, budget=budget)

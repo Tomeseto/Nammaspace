@@ -3,13 +3,31 @@ export interface HealthStatus {
   storage_root: string;
   disk_free_gb: number;
   disk_total_gb: number;
+  cpu_pct?: number;
+  cpu_cores?: number;
+  cpu_threads?: number;
+  ram_used_gb?: number;
+  ram_available_gb?: number;
+  ram_total_gb?: number;
+  budget?: {
+    vram_budget_gb: number;
+    ram_budget_gb: number;
+    recommended_preset: string;
+    recommended_image_cache_mode: string;
+    max_safe_gaussians: number;
+    notes?: string[];
+  };
   tools: Record<string, boolean>;
   gpu: {
     name: string;
+    driver_version?: string | null;
     memory_used_mb: number;
+    memory_free_mb?: number;
     memory_total_mb: number;
-    temperature_c: number;
-    utilization_pct: number;
+    temperature_c: number | null;
+    utilization_pct: number | null;
+    power_draw_w?: number | null;
+    power_limit_w?: number | null;
   } | null;
 }
 
@@ -43,6 +61,9 @@ export interface RunProgress {
   num_gaussians?: number;
   vram_mb?: number;
   peak_vram_mb?: number;
+  iter_per_sec?: number;
+  res_scale?: number;
+  last_checkpoint_step?: number;
 }
 
 export interface RunRecord {

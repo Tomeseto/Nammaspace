@@ -35,11 +35,16 @@ export function SplatViewer({ manifest }: Props) {
 
   const [navMode, setNavMode] = useState<"orbit" | "fps">("orbit");
   const [moveSpeed, setMoveSpeed] = useState<number>(2.5);
+  const [pixelRatioCap, setPixelRatioCap] = useState<number>(Math.min(window.devicePixelRatio || 1, 2));
+  const [assetChoice, setAssetChoice] = useState<string>("auto");
+  const [enableLod, setEnableLod] = useState<boolean>(manifest.num_gaussians > 2_500_000);
+  const [playingPath, setPlayingPath] = useState<boolean>(false);
   const [showSplats, setShowSplats] = useState(true);
   const [showTrajectory, setShowTrajectory] = useState(true);
   const [showSparse, setShowSparse] = useState(false);
   const [showMesh, setShowMesh] = useState(false);
   const [loadStatus, setLoadStatus] = useState<string>("Loading Gaussian Splats...");
+  const [glRendererInfo, setGlRendererInfo] = useState<string>("");
   const [perf, setPerf] = useState<{ fps: number; p50Ms: number; p95Ms: number }>({
     fps: 0,
     p50Ms: 0,
@@ -48,14 +53,17 @@ export function SplatViewer({ manifest }: Props) {
 
   const navModeRef = useRef(navMode);
   const moveSpeedRef = useRef(moveSpeed);
+  const playingPathRef = useRef(playingPath);
   navModeRef.current = navMode;
   moveSpeedRef.current = moveSpeed;
+  playingPathRef.current = playingPath;
 
   const splatGroupRef = useRef<THREE.Group | null>(null);
   const trajGroupRef = useRef<THREE.Group | null>(null);
   const sparseGroupRef = useRef<THREE.Group | null>(null);
   const meshGroupRef = useRef<THREE.Group | null>(null);
   const resetCamFnRef = useRef<(() => void) | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
 
   useEffect(() => {
     if (splatGroupRef.current) splatGroupRef.current.visible = showSplats;
@@ -74,6 +82,12 @@ export function SplatViewer({ manifest }: Props) {
   }, [showMesh]);
 
   useEffect(() => {
+    if (rendererRef.current) {
+      rendererRef.current.setPixelRatio(pixelRatioCap);
+    }
+  }, [pixelRatioCap]);
+
+  useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
@@ -83,16 +97,34 @@ export function SplatViewer({ manifest }: Props) {
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x0b0e13);
 
-    const camera = new THREE.PerspectiveCamera(60, width / height, 0.05, 500);
+    const camera = new THREE.PerspectiveCamera(60, width / height, 0.02, 2000);
     camera.position.set(0, 1.4, 3.2);
 
     const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(pixelRatioCap);
     renderer.setSize(width, height);
+    rendererRef.current = renderer;
     container.innerHTML = "";
     container.appendChild(renderer.domElement);
 
-    const spark = new SparkRenderer({ renderer });
+    try {
+      const gl = renderer.getContext();
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) {
+        const unmasked = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+        setGlRendererInfo(String(unmasked || ""));
+      }
+    } catch {
+      setGlRendererInfo("");
+    }
+
+    const spark = new SparkRenderer({
+      renderer,
+      enableLod,
+      lodSplatCount: 8_000_000,
+      lodRenderScale: 1.0,
+      maxPagedSplats: 16_777_216,
+    });
     scene.add(spark);
 
     const ambient = new THREE.AmbientLight(0xffffff, 0.9);
@@ -101,13 +133,14 @@ export function SplatViewer({ manifest }: Props) {
     dirLight.position.set(4, 8, 5);
     scene.add(dirLight);
 
-    const grid = new THREE.GridHelper(12, 24, 0x334155, 0x1e293b);
+    const grid = new THREE.GridHelper(24, 48, 0x334155, 0x1e293b);
     grid.position.y = manifest.floor_plane?.detected ? manifest.floor_plane.floor_y_viewer : -1.0;
     scene.add(grid);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
+    controls.maxDistance = 1500;
     controls.target.set(0, 0, 0);
 
     const splatGroup = new THREE.Group();
@@ -129,16 +162,19 @@ export function SplatViewer({ manifest }: Props) {
     const sceneToViewer = matrixFromRowMajor(manifest.scene_to_viewer_matrix);
 
     const splatUrl =
-      manifest.asset_urls.spz ||
-      manifest.asset_urls.ply_compressed ||
-      manifest.asset_urls.ply ||
-      manifest.asset_urls.sog;
+      assetChoice !== "auto" && manifest.asset_urls[assetChoice]
+        ? manifest.asset_urls[assetChoice]
+        : manifest.asset_urls.spz ||
+          manifest.asset_urls.ply_compressed ||
+          manifest.asset_urls.ply ||
+          manifest.asset_urls.sog;
 
     let splatMesh: SplatMesh | null = null;
     if (splatUrl) {
       setLoadStatus(`Loading ${splatUrl.split("/").pop()} ...`);
       splatMesh = new SplatMesh({
         url: splatUrl,
+        lod: enableLod ? "quality" : undefined,
         onLoad: () => {
           setLoadStatus(`Ready (${manifest.num_gaussians.toLocaleString()} splats)`);
         },
@@ -157,8 +193,11 @@ export function SplatViewer({ manifest }: Props) {
 
     let initialCamPos = new THREE.Vector3(0, 1.2, 3.0);
     let initialTarget = new THREE.Vector3(0, 0, 0);
+    const trajectoryPoses: { pos: THREE.Vector3; quat: THREE.Quaternion }[] = [];
+    let playbackProgress = 0;
 
     const applyResetCamera = () => {
+      setPlayingPath(false);
       camera.position.copy(initialCamPos);
       controls.target.copy(initialTarget);
       camera.lookAt(initialTarget);
@@ -166,7 +205,7 @@ export function SplatViewer({ manifest }: Props) {
     };
     resetCamFnRef.current = applyResetCamera;
 
-    // Load camera trajectory overlay
+    // Load camera trajectory overlay & playback path
     if (manifest.asset_urls.cameras_json) {
       fetch(manifest.asset_urls.cameras_json)
         .then((r) => r.json())
@@ -181,7 +220,9 @@ export function SplatViewer({ manifest }: Props) {
           cams.forEach((c, idx) => {
             const m = matrixFromRowMajor(c.viewer_matrix);
             const p = new THREE.Vector3().setFromMatrixPosition(m);
+            const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(m));
             pathPoints.push(p);
+            trajectoryPoses.push({ pos: p, quat: q });
 
             if (idx === 0) {
               initialCamPos.copy(p);
@@ -343,7 +384,15 @@ export function SplatViewer({ manifest }: Props) {
       frameTimes.push(frameMs);
       if (frameTimes.length > 90) frameTimes.shift();
 
-      if (navModeRef.current === "fps") {
+      if (playingPathRef.current && trajectoryPoses.length >= 2) {
+        controls.enabled = false;
+        playbackProgress = (playbackProgress + dt * Math.max(0.5, moveSpeedRef.current * 0.6)) % (trajectoryPoses.length - 1);
+        const idx0 = Math.floor(playbackProgress);
+        const idx1 = Math.min(trajectoryPoses.length - 1, idx0 + 1);
+        const alpha = playbackProgress - idx0;
+        camera.position.lerpVectors(trajectoryPoses[idx0].pos, trajectoryPoses[idx1].pos, alpha);
+        camera.quaternion.slerpQuaternions(trajectoryPoses[idx0].quat, trajectoryPoses[idx1].quat, alpha);
+      } else if (navModeRef.current === "fps") {
         controls.enabled = false;
         const speed = moveSpeedRef.current * dt;
         const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
@@ -389,9 +438,10 @@ export function SplatViewer({ manifest }: Props) {
       window.removeEventListener("resize", onResize);
       controls.dispose();
       splatMesh?.dispose();
+      rendererRef.current = null;
       renderer.dispose();
     };
-  }, [manifest]);
+  }, [manifest, assetChoice, enableLod]);
 
   const toggleFullscreen = () => {
     const el = wrapperRef.current;
@@ -403,22 +453,38 @@ export function SplatViewer({ manifest }: Props) {
     }
   };
 
+  const splatFormatKeys = ["spz", "ply_compressed", "ply", "sog"].filter((k) => manifest.asset_urls[k]);
+
   return (
     <div ref={wrapperRef} className="viewer-wrap">
       <div className="card row" style={{ justifyContent: "space-between" }}>
         <div className="row">
           <button
             className={`tab-btn ${navMode === "orbit" ? "active" : ""}`}
-            onClick={() => setNavMode("orbit")}
+            onClick={() => {
+              setPlayingPath(false);
+              setNavMode("orbit");
+            }}
           >
             Orbit Controls
           </button>
           <button
             className={`tab-btn ${navMode === "fps" ? "active" : ""}`}
-            onClick={() => setNavMode("fps")}
+            onClick={() => {
+              setPlayingPath(false);
+              setNavMode("fps");
+            }}
           >
             First-Person (WASD + Drag)
           </button>
+          {manifest.asset_urls.cameras_json && (
+            <button
+              className={`tab-btn ${playingPath ? "active" : ""}`}
+              onClick={() => setPlayingPath((v) => !v)}
+            >
+              {playingPath ? "Pause Path" : "Play Path"}
+            </button>
+          )}
           <label className="row" style={{ fontSize: 12 }}>
             Speed
             <input
@@ -431,6 +497,31 @@ export function SplatViewer({ manifest }: Props) {
               style={{ width: 90 }}
             />
             <span>{moveSpeed.toFixed(1)}</span>
+          </label>
+          <label className="row" style={{ fontSize: 12 }}>
+            DPR
+            <select value={pixelRatioCap} onChange={(e) => setPixelRatioCap(Number(e.target.value))}>
+              <option value={1}>1.0x</option>
+              <option value={1.5}>1.5x</option>
+              <option value={2}>2.0x</option>
+            </select>
+          </label>
+          {splatFormatKeys.length > 1 && (
+            <label className="row" style={{ fontSize: 12 }}>
+              Asset
+              <select value={assetChoice} onChange={(e) => setAssetChoice(e.target.value)}>
+                <option value="auto">Auto</option>
+                {splatFormatKeys.map((k) => (
+                  <option key={k} value={k}>
+                    {k}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <label className="row" style={{ fontSize: 12 }}>
+            <input type="checkbox" checked={enableLod} onChange={(e) => setEnableLod(e.target.checked)} />
+            LoD (8M)
           </label>
           <button className="btn btn-secondary" onClick={() => resetCamFnRef.current?.()}>
             Reset Camera
@@ -481,6 +572,7 @@ export function SplatViewer({ manifest }: Props) {
             Scale: {manifest.scale_calibration.is_metric ? "Metric calibrated" : "Uncalibrated monocular"} | Frame:{" "}
             {manifest.viewer_coordinate_convention}
           </div>
+          {glRendererInfo && <div style={{ color: "var(--muted)" }}>GPU: {glRendererInfo}</div>}
         </div>
       </div>
     </div>

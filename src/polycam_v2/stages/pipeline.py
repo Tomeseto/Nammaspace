@@ -139,7 +139,7 @@ def run_reconstruction_pipeline(
     def _record_result(res: StageResult) -> None:
         stage_timings[res.stage.value] = round(res.duration_sec, 3)
         warnings.extend(res.warnings)
-        _emit_stage(res.stage, res.status, res.outputs)
+        _emit_stage(res.stage, res.status, {"duration_sec": round(res.duration_sec, 3), **res.outputs})
 
     try:
         dataset: ReconstructionDataset
@@ -171,7 +171,7 @@ def run_reconstruction_pipeline(
             if video_path is None:
                 raise ValueError("video_path is required when starting at video_ingest")
             staged_video, sha256, size_bytes, res = ingest_video(
-                video_path, videos_dir, copy_source=copy_video, logger=logger
+                video_path, videos_dir, copy_source=(copy_video and cfg.copy_source_video), logger=logger
             )
             _record_result(res)
         else:
@@ -224,6 +224,21 @@ def run_reconstruction_pipeline(
             _check_cancel()
             _emit_stage(StageName.KEYFRAME_SELECT, "started")
             _, res = select_keyframes(dataset.frames, cfg, logger=logger)
+            if cfg.cleanup_intermediates:
+                removed_unselected = 0
+                for f in dataset.frames:
+                    if f.split == "unselected":
+                        for p_str in (f.source_image_path, f.working_image_path):
+                            if p_str:
+                                p_obj = Path(p_str)
+                                if p_obj.is_file():
+                                    p_obj.unlink(missing_ok=True)
+                                    removed_unselected += 1
+                if removed_unselected and logger:
+                    logger.emit(
+                        f"Storage-lean cleanup: removed {removed_unselected} unselected frame files",
+                        stage=StageName.KEYFRAME_SELECT.value,
+                    )
             _save_dataset(dataset, run_dir)
             _record_result(res)
 

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
+from ..config.hardware import get_cached_resource_budget
 from ..config.settings import AppSettings, PipelineConfig
 from ..core.contracts import (
     CameraPose,
@@ -37,6 +42,17 @@ class PoseEstimationError(RuntimeError):
         self.report = report
 
 
+@lru_cache(maxsize=4)
+def _onnx_cuda_provider_available(colmap_bin: str) -> bool:
+    """Check whether CUDA 12 + cuDNN 9 DLLs required by COLMAP's onnxruntime_providers_cuda.dll are present."""
+    search_dirs = [Path(colmap_bin).parent, *[Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]]
+    required = ("cublasLt64_12.dll", "nvrtc64_120_0.dll", "cudnn64_9.dll")
+    for dll in required:
+        if not any((d / dll).is_file() for d in search_dirs if d.is_dir()):
+            return False
+    return True
+
+
 def _run_colmap(
     args: list[str],
     colmap_bin: str,
@@ -59,11 +75,12 @@ def _run_colmap(
     return proc
 
 
-def _stage_selected_images(dataset: ReconstructionDataset, images_dir: Path) -> dict[str, int]:
-    """Copy selected working images into COLMAP input folder preserving frame order by name."""
+def _stage_selected_images(dataset: ReconstructionDataset, images_dir: Path, max_workers: int = 8) -> dict[str, int]:
+    """Stage selected working images into COLMAP input folder via hardlink/copy in parallel."""
     if images_dir.exists():
         shutil.rmtree(images_dir)
     images_dir.mkdir(parents=True, exist_ok=True)
+    tasks: list[tuple[Path, Path, str, int]] = []
     name_to_idx: dict[str, int] = {}
     for idx, frame in enumerate(dataset.frames):
         if frame.split == "unselected":
@@ -73,9 +90,40 @@ def _stage_selected_images(dataset: ReconstructionDataset, images_dir: Path) -> 
             raise FileNotFoundError(f"Selected frame image missing: {src}")
         target_name = f"{frame.frame_id}{src.suffix.lower()}"
         dst = images_dir / target_name
-        shutil.copy2(src, dst)
+        tasks.append((src, dst, target_name, idx))
         name_to_idx[target_name] = idx
+
+    def _link_or_copy(item: tuple[Path, Path, str, int]) -> None:
+        src, dst, _, _ = item
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    if tasks:
+        with ThreadPoolExecutor(max_workers=max(1, min(len(tasks), max_workers))) as pool:
+            list(pool.map(_link_or_copy, tasks))
     return name_to_idx
+
+
+def _compute_sfm_cache_key(dataset: ReconstructionDataset, config: PipelineConfig, settings: AppSettings) -> str:
+    selected_sigs = [
+        f"{f.frame_id}:{f.working_width}x{f.working_height}"
+        for f in dataset.frames
+        if f.split != "unselected"
+    ]
+    payload = {
+        "frames": selected_sigs,
+        "camera_model": config.camera_model,
+        "single_camera": config.single_camera,
+        "feature_type": config.colmap_feature_type,
+        "matcher_type": config.colmap_matcher_type,
+        "max_num_features": config.colmap_max_num_features,
+        "loop_closure_overlap": config.loop_closure_overlap,
+        "guided_matching": config.colmap_guided_matching,
+        "vocab_tree": bool(settings.tools.vocab_tree_path),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 class ColmapFeatureMatcher(FeatureMatcher):
@@ -95,14 +143,35 @@ class ColmapFeatureMatcher(FeatureMatcher):
 
         db_path = work_dir / "database.db"
         images_dir = work_dir / "images"
+        cache_meta_path = work_dir / "sfm_cache_key.json"
+        cache_key = _compute_sfm_cache_key(dataset, config, settings)
+
+        if config.reuse_sfm_cache and db_path.is_file() and cache_meta_path.is_file():
+            try:
+                cached = json.loads(cache_meta_path.read_text(encoding="utf-8"))
+                if cached.get("cache_key") == cache_key and db_path.stat().st_size > 0:
+                    if on_progress:
+                        on_progress("pose_estimate", {"substage": "feature_cache_hit", "database": str(db_path)})
+                    return db_path
+            except Exception:
+                pass
+
         if db_path.exists():
             db_path.unlink()
 
+        budget = get_cached_resource_budget()
+        threads = str(config.cpu_threads or budget.colmap_threads)
         use_gpu = "1" if config.colmap_use_gpu else "0"
         feat_type = config.colmap_feature_type.upper()
+        colmap_feat_enum = "ALIKED_N16ROT" if feat_type == "ALIKED" else feat_type
+        onnx_gpu_ok = _onnx_cuda_provider_available(colmap_bin)
+        extract_use_gpu = "0" if (feat_type == "ALIKED" and not onnx_gpu_ok) else use_gpu
 
         if on_progress:
-            on_progress("pose_estimate", {"substage": "feature_extraction", "feature_type": feat_type})
+            on_progress(
+                "pose_estimate",
+                {"substage": "feature_extraction", "feature_type": colmap_feat_enum, "threads": threads, "use_gpu": extract_use_gpu},
+            )
 
         extract_args = [
             "feature_extractor",
@@ -115,22 +184,32 @@ class ColmapFeatureMatcher(FeatureMatcher):
             "--ImageReader.single_camera",
             "1" if config.single_camera else "0",
             "--FeatureExtraction.type",
-            feat_type,
+            colmap_feat_enum,
             "--FeatureExtraction.use_gpu",
-            use_gpu,
+            extract_use_gpu,
+            "--FeatureExtraction.num_threads",
+            threads,
         ]
+        if extract_use_gpu == "1":
+            extract_args.extend(["--FeatureExtraction.gpu_index", "0"])
         if feat_type == "SIFT":
-            extract_args.extend(["--SiftExtraction.max_num_features", "8192"])
+            extract_args.extend(["--SiftExtraction.max_num_features", str(config.colmap_max_num_features)])
         elif feat_type == "ALIKED":
-            extract_args.extend(["--AlikedExtraction.max_num_features", "4096"])
+            aliked_max = min(config.colmap_max_num_features, 8192)
+            extract_args.extend(["--AlikedExtraction.max_num_features", str(aliked_max)])
 
         _run_colmap(extract_args, colmap_bin)
 
         num_selected = sum(1 for f in dataset.frames if f.split != "unselected")
         matcher = config.colmap_matcher_type
+        is_onnx_matcher = matcher in ("sift_lightglue", "aliked_lightglue") or feat_type == "ALIKED"
+        match_use_gpu = "0" if (is_onnx_matcher and not onnx_gpu_ok) else use_gpu
 
         if on_progress:
-            on_progress("pose_estimate", {"substage": "feature_matching", "matcher": matcher})
+            on_progress(
+                "pose_estimate",
+                {"substage": "feature_matching", "matcher": matcher, "threads": threads, "use_gpu": match_use_gpu},
+            )
 
         if matcher == "exhaustive" or num_selected <= 35:
             match_cmd = "exhaustive_matcher"
@@ -139,9 +218,38 @@ class ColmapFeatureMatcher(FeatureMatcher):
                 "--database_path",
                 str(db_path),
                 "--FeatureMatching.use_gpu",
-                use_gpu,
+                match_use_gpu,
+                "--FeatureMatching.num_threads",
+                threads,
             ]
-        elif matcher == "vocab_tree" and settings.tools.vocab_tree_path:
+        elif matcher == "vocab_tree":
+            if not settings.tools.vocab_tree_path or not Path(settings.tools.vocab_tree_path).is_file():
+                raise RuntimeError(
+                    "vocab_tree matching requested, but vocab_tree_path is missing. "
+                    "Run `python scripts/setup_tools.py --install-vocab-tree` or select sequential/lightglue."
+                )
+            # First ensure temporal neighbors are matched sequentially, then augment with vocab-tree loop/cross-view pairs
+            seq_args = [
+                "sequential_matcher",
+                "--database_path",
+                str(db_path),
+                "--SequentialMatching.overlap",
+                str(config.loop_closure_overlap),
+                "--SequentialMatching.quadratic_overlap",
+                "1",
+                "--SequentialMatching.num_threads",
+                threads,
+                "--FeatureMatching.use_gpu",
+                match_use_gpu,
+                "--FeatureMatching.num_threads",
+                threads,
+                "--FeatureMatching.type",
+                "ALIKED_BRUTEFORCE" if feat_type == "ALIKED" else "SIFT_BRUTEFORCE",
+            ]
+            if match_use_gpu == "1":
+                seq_args.extend(["--FeatureMatching.gpu_index", "0"])
+            _run_colmap(seq_args, colmap_bin)
+
             match_cmd = "vocab_tree_matcher"
             match_args = [
                 match_cmd,
@@ -149,8 +257,14 @@ class ColmapFeatureMatcher(FeatureMatcher):
                 str(db_path),
                 "--VocabTreeMatching.vocab_tree_path",
                 settings.tools.vocab_tree_path,
+                "--VocabTreeMatching.num_images",
+                "45",
+                "--VocabTreeMatching.num_threads",
+                threads,
                 "--FeatureMatching.use_gpu",
-                use_gpu,
+                match_use_gpu,
+                "--FeatureMatching.num_threads",
+                threads,
             ]
         else:
             match_cmd = "sequential_matcher"
@@ -162,10 +276,14 @@ class ColmapFeatureMatcher(FeatureMatcher):
                 str(config.loop_closure_overlap),
                 "--SequentialMatching.quadratic_overlap",
                 "1",
+                "--SequentialMatching.num_threads",
+                threads,
                 "--FeatureMatching.use_gpu",
-                use_gpu,
+                match_use_gpu,
+                "--FeatureMatching.num_threads",
+                threads,
             ]
-            if settings.tools.vocab_tree_path and Path(settings.tools.vocab_tree_path).is_file():
+            if feat_type == "SIFT" and settings.tools.vocab_tree_path and Path(settings.tools.vocab_tree_path).is_file():
                 match_args.extend([
                     "--SequentialMatching.loop_detection",
                     "1",
@@ -174,6 +292,11 @@ class ColmapFeatureMatcher(FeatureMatcher):
                     "--SequentialMatching.vocab_tree_path",
                     settings.tools.vocab_tree_path,
                 ])
+
+        if match_use_gpu == "1":
+            match_args.extend(["--FeatureMatching.gpu_index", "0"])
+        if config.colmap_guided_matching:
+            match_args.extend(["--FeatureMatching.guided_matching", "1"])
 
         if matcher == "sift_lightglue":
             match_args.extend(["--FeatureMatching.type", "SIFT_LIGHTGLUE"])
@@ -185,6 +308,7 @@ class ColmapFeatureMatcher(FeatureMatcher):
             match_args.extend(["--FeatureMatching.type", "SIFT_BRUTEFORCE"])
 
         _run_colmap(match_args, colmap_bin)
+        cache_meta_path.write_text(json.dumps({"cache_key": cache_key}, indent=2), encoding="utf-8")
         return db_path
 
 
@@ -195,6 +319,7 @@ def validate_pose_estimation(
     num_points: int,
     num_components: int,
     config: PipelineConfig,
+    registered_mask: list[bool] | None = None,
 ) -> PoseValidationReport:
     issues: list[ValidationIssue] = []
     registered_count = len(registered_poses)
@@ -280,6 +405,40 @@ def validate_pose_estimation(
                 message=f"Max camera step jump is {max_jump:.1f}x median step; potential drift or tracking skip.",
             )
         )
+    if registered_mask and len(registered_mask) >= 10:
+        max_unreg_run = 0
+        cur_run = 0
+        for ok in registered_mask:
+            if not ok:
+                cur_run += 1
+                if cur_run > max_unreg_run:
+                    max_unreg_run = cur_run
+            else:
+                cur_run = 0
+        gap_ratio = max_unreg_run / float(len(registered_mask))
+        if max_unreg_run >= 12 and gap_ratio > 0.35:
+            valid = False
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="MISSING_RECORDING_SECTION",
+                    message=(
+                        f"Missing contiguous recording section: {max_unreg_run}/{len(registered_mask)} "
+                        f"({gap_ratio:.1%}) consecutive frames failed to register."
+                    ),
+                )
+            )
+        elif max_unreg_run >= 8 and gap_ratio > 0.15:
+            issues.append(
+                ValidationIssue(
+                    severity="warning",
+                    code="TEMPORAL_COVERAGE_GAP",
+                    message=(
+                        f"Contiguous unregistered gap of {max_unreg_run}/{len(registered_mask)} "
+                        f"({gap_ratio:.1%}) selected frames detected."
+                    ),
+                )
+            )
 
     return PoseValidationReport(
         valid=valid,
@@ -318,7 +477,9 @@ class ColmapPoseEstimator(PoseEstimator):
             shutil.rmtree(sparse_root)
         sparse_root.mkdir(parents=True, exist_ok=True)
 
-        name_to_idx = _stage_selected_images(dataset, images_dir)
+        budget = get_cached_resource_budget()
+        threads = str(config.cpu_threads or budget.colmap_threads)
+        name_to_idx = _stage_selected_images(dataset, images_dir, max_workers=budget.cpu_workers_io)
         selected_count = len(name_to_idx)
         if selected_count < 4:
             raise PoseEstimationError(f"Need at least 4 selected frames for SfM, got {selected_count}")
@@ -327,36 +488,49 @@ class ColmapPoseEstimator(PoseEstimator):
         db_path = matcher.extract_and_match(dataset, work_dir, config, settings, on_progress=on_progress)
 
         if on_progress:
-            on_progress("pose_estimate", {"substage": "mapping", "mapper": config.colmap_mapper_type})
+            on_progress("pose_estimate", {"substage": "mapping", "mapper": config.colmap_mapper_type, "threads": threads})
 
         if config.colmap_mapper_type == "global" or config.pose_backend == "colmap_global":
-            _run_colmap(
-                [
-                    "global_mapper",
-                    "--database_path",
-                    str(db_path),
-                    "--image_path",
-                    str(images_dir),
-                    "--output_path",
-                    str(sparse_root),
-                ],
-                colmap_bin,
-            )
+            global_args = [
+                "global_mapper",
+                "--database_path",
+                str(db_path),
+                "--image_path",
+                str(images_dir),
+                "--output_path",
+                str(sparse_root),
+                "--GlobalMapper.num_threads",
+                threads,
+            ]
+            if config.colmap_use_gpu and config.colmap_ba_use_gpu:
+                global_args.extend([
+                    "--GlobalMapper.gp_use_gpu",
+                    "1",
+                    "--GlobalMapper.gp_gpu_index",
+                    "0",
+                    "--GlobalMapper.ba_ceres_use_gpu",
+                    "1",
+                    "--GlobalMapper.ba_gpu_index",
+                    "0",
+                ])
+            _run_colmap(global_args, colmap_bin)
         else:
-            _run_colmap(
-                [
-                    "mapper",
-                    "--database_path",
-                    str(db_path),
-                    "--image_path",
-                    str(images_dir),
-                    "--output_path",
-                    str(sparse_root),
-                    "--Mapper.ba_global_max_num_iterations",
-                    "30",
-                ],
-                colmap_bin,
-            )
+            mapper_args = [
+                "mapper",
+                "--database_path",
+                str(db_path),
+                "--image_path",
+                str(images_dir),
+                "--output_path",
+                str(sparse_root),
+                "--Mapper.num_threads",
+                threads,
+                "--Mapper.ba_global_max_num_iterations",
+                str(config.colmap_ba_global_max_iterations),
+            ]
+            if config.colmap_use_gpu and config.colmap_ba_use_gpu:
+                mapper_args.extend(["--Mapper.ba_use_gpu", "1", "--Mapper.ba_gpu_index", "0"])
+            _run_colmap(mapper_args, colmap_bin)
 
         component_dirs = sorted([d for d in sparse_root.iterdir() if d.is_dir()], key=lambda d: d.name)
         if not component_dirs:
@@ -424,8 +598,35 @@ class ColmapPoseEstimator(PoseEstimator):
             for f in dataset.frames
             if f.pose and f.pose.registered and f.pose.cam_to_world is not None
         ]
+
+        # Reject extreme spatial outlier poses (e.g. global_mapper translation drift) before training
+        if len(ordered_c2w) >= 12:
+            centers_all = np.array([m[:3, 3] for m in ordered_c2w])
+            med_c = np.median(centers_all, axis=0)
+            dists_c = np.linalg.norm(centers_all - med_c, axis=1)
+            p75_c = float(np.percentile(dists_c, 75))
+            outlier_thresh = max(25.0, p75_c * 5.0)
+            outlier_count = 0
+            for f in dataset.frames:
+                if f.pose and f.pose.registered and f.pose.cam_to_world is not None:
+                    pos = np.asarray(f.pose.cam_to_world, dtype=np.float64)[:3, 3]
+                    if float(np.linalg.norm(pos - med_c)) > outlier_thresh:
+                        f.pose = CameraPose(registered=False)
+                        outlier_count += 1
+            if outlier_count > 0:
+                ordered_c2w = [
+                    np.asarray(f.pose.cam_to_world, dtype=np.float64)
+                    for f in dataset.frames
+                    if f.pose and f.pose.registered and f.pose.cam_to_world is not None
+                ]
+
         reproj_errors = [pt.error for pt in colmap_points]
 
+        registered_mask = [
+            bool(f.pose and f.pose.registered)
+            for f in dataset.frames
+            if f.split != "unselected"
+        ]
         report = validate_pose_estimation(
             selected_count=selected_count,
             registered_poses=ordered_c2w,
@@ -433,6 +634,7 @@ class ColmapPoseEstimator(PoseEstimator):
             num_points=len(colmap_points),
             num_components=len(component_dirs),
             config=config,
+            registered_mask=registered_mask,
         )
 
         # Export canonical sparse PLY even if validation fails so users can inspect failure diagnostics

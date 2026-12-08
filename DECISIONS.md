@@ -17,9 +17,9 @@
 - **Context**: COLMAP and `gsplat` operate in OpenCV `+Y` down world coordinates; Three.js, Spark, and GLTF meshes expect `+Y` up. Inconsistent ad-hoc flips cause misaligned camera frustums, sparse points, splats, and meshes.
 - **Decision**: Keep reconstruction coordinates canonical in `OPENCV_COLMAP_Y_DOWN` across stages 6–12 and compute a single explicit `4x4` `scene_to_viewer_matrix` (gravity-aligned from registered camera up-vectors, falling back to `Rx(180°)`). Store it in `dataset.json` and apply the exact same matrix to splats, sparse points, camera trajectory, and exported viewer meshes.
 
-## ADR-005: Bounded VRAM Training Defaults for RTX 4050 (6 GB)
-- **Context**: WDDM desktop compositing consumes ~0.4–0.6 GB on Windows, leaving ~5.4 GB usable CUDA memory. Unbounded 4K training or SH degree 3 over 2M splats risks OOM or hardware instability.
-- **Decision**: Default presets cap training max edge (`768`–`1280` px), use `packed=True`, limit `sh_degree` to `1`–`2`, enforce a single-job GPU mutex, track `torch.cuda.max_memory_allocated()`, checkpoint periodically, and catch OOM errors cleanly.
+## ADR-005: Hardware-Aware Resource Budgets (Updated for RTX 4090 / 64 GB Workstation)
+- **Context**: Originally tuned for an RTX 4050 Laptop (6 GB VRAM / 16 GB RAM) with hardcoded `5.4 GB` VRAM limits, `1280 px` caps, CPU-resident float32 images, and `400k` init caps. Migrated to an Intel i9-13900K (24C/32T), 63.69 GB RAM, and NVIDIA RTX 4090 (23.99 GB total / ~22.6 GB free VRAM).
+- **Decision**: Compute dynamic budgets in `config/hardware.py` (~85% of live free VRAM = `~19.2 GB`, ~85% of free RAM capped at `52 GB`, P+E-core-aware thread counts). Enable TF32, 3-tier `uint8` image caching (`gpu_uint8` / `cpu_pinned` / `disk`), GPU Bundle Adjustment, and higher resolution/Gaussian presets (`high_quality`, `max_fidelity`, `experimental_extreme`), while retaining single-job GPU locking and explicit fallback recording.
 
 ## ADR-006: Genuine Evaluation via Deterministic Held-Out Splits
 - **Context**: Training-view PSNR hides overfitting, floaters, and geometric drift.

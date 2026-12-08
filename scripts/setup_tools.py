@@ -26,6 +26,14 @@ PINNED_TOOLS = {
         "sha256": "c493d88cb4a43f21afba42cb55bf786e5434a0420e73db0ba1454c5d8b3686ae",
         "dest": "colmap",
     },
+    "ffmpeg-8.1": {
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip",
+        "dest": "ffmpeg",
+    },
+    "vocab-tree-256k": {
+        "url": "https://github.com/colmap/colmap/releases/download/3.11.1/vocab_tree_faiss_flickr100K_words256K.bin",
+        "dest": "colmap-vocab/vocab_tree_faiss_flickr100K_words256K.bin",
+    },
 }
 
 
@@ -88,15 +96,53 @@ def install_colmap(cuda: bool = True) -> None:
     print(f"Installed {key} to {dest}")
 
 
+def install_ffmpeg() -> None:
+    spec = PINNED_TOOLS["ffmpeg-8.1"]
+    tools_dir = REPO_ROOT / "tools"
+    dl_dir = tools_dir / "downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    archive = dl_dir / Path(spec["url"]).name
+    if not archive.exists():
+        print(f"Downloading {spec['url']} ...")
+        with urllib.request.urlopen(spec["url"], timeout=180) as r, open(archive, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+    with zipfile.ZipFile(archive) as z:
+        z.extractall(tools_dir)
+    for d in tools_dir.glob("ffmpeg-n8.1*"):
+        dest = tools_dir / "ffmpeg"
+        if dest.exists():
+            shutil.rmtree(dest)
+        d.rename(dest)
+        break
+    print(f"Installed FFmpeg 8.1 to {tools_dir / 'ffmpeg'}")
+
+
+def install_vocab_tree() -> None:
+    spec = PINNED_TOOLS["vocab-tree-256k"]
+    dest = REPO_ROOT / "tools" / spec["dest"]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        print(f"Downloading {spec['url']} ...")
+        with urllib.request.urlopen(spec["url"], timeout=120) as r, open(dest, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+    print(f"Installed COLMAP Faiss vocab tree to {dest}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check or install Polycam V2 external reconstruction tools")
     parser.add_argument("--check", action="store_true", help="Inspect tool paths and runtime health")
     parser.add_argument("--install-colmap", action="store_true", help="Download and verify pinned COLMAP 4.2.1 Windows release")
+    parser.add_argument("--install-ffmpeg", action="store_true", help="Download FFmpeg 8.1 Windows GPL release")
+    parser.add_argument("--install-vocab-tree", action="store_true", help="Download COLMAP 4.x Faiss 256K vocabulary tree")
     parser.add_argument("--nocuda", action="store_true", help="Install CPU-only COLMAP instead of CUDA")
     args = parser.parse_args()
 
     if args.install_colmap:
         install_colmap(cuda=not args.nocuda)
+    if args.install_ffmpeg:
+        install_ffmpeg()
+    if args.install_vocab_tree:
+        install_vocab_tree()
     return check_tools()
 
 

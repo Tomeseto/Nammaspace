@@ -1,44 +1,38 @@
 # HANDOFF.md — Session Continuation Context
 
-*Updated at Phase 7 completion — 2026-12-08.*
+*Updated at Phase 8 workstation migration completion — 2026-12-08.*
 
 ## 1. Current Project State
-Polycam V2 is implemented end-to-end across all 14 reconstruction stages, SQLite + FastAPI backend, GPU-locked local worker, React/TypeScript + Three.js/Spark 3D viewer, experiment tracking/comparison suite, and automated `pytest` tests.
+Polycam V2 is migrated and optimized for the RTX 4090 workstation (Intel Core i9-13900K, 64 GB RAM, NVIDIA GeForce RTX 4090 ~22.6 GB free VRAM) across all 14 reconstruction stages, SQLite + FastAPI backend, GPU-locked local worker, React/TypeScript + Three.js/Spark 3D viewer, and automated `pytest` tests (18/18 passing).
 
-Both a 61-frame `tum_fr3_office` sequence (muxed `.mp4`) and an unmodified 280.7 MB handheld iPad Pro HEVC `.mov` video (`arkit_41069048.mov`) successfully completed the full reconstruction pipeline on the local RTX 4050 Laptop GPU.
+Source video `F305.mov` (`3.80 GiB`, `1080x1920` portrait H.264 @ `59.94 fps`, `1386.14 s` / 23m06s, iPhone 15 Plus) has been inspected and a dedicated `max_fidelity` launch configuration is documented in `HARDWARE_OPTIMIZATION_REPORT.md`.
 
 ## 2. Exact Working Commands
 ```powershell
 # Verify tools & storage configuration
-python scripts/setup_tools.py --check
+.\.venv\Scripts\python.exe scripts/setup_tools.py --check
 
-# Run automated test suite (13 tests, including live CUDA checkpoint/resume)
-pytest -v
+# Run automated test suite (18 tests, including live RTX 4090 GPU & progressive resolution)
+.\.venv\Scripts\python.exe -m pytest -v
 
 # Build React + TypeScript + Spark frontend
 cd frontend
 npm run build
 cd ..
 
-# Run CLI reconstruction pipeline
-python scripts/run_pipeline.py --video path/to/video.mp4 --project-id my-room --preset balanced
-
-# Clone SfM dataset into a new run for controlled training ablations
-python scripts/run_pipeline.py --project-id my-room --source-run-id run_base --run-id run_absgs --start-stage gaussian_init --absgrad --antialiased
+# Start full web application (FastAPI + built React/Spark UI)
+.\.venv\Scripts\python.exe scripts/run_server.py --host 127.0.0.1 --port 8000
 
 # Compare recorded experiments
-python scripts/compare_runs.py <exp_id_1> <exp_id_2>
-
-# Start full web application (FastAPI + built React/Spark UI)
-python scripts/run_server.py --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe scripts/compare_runs.py <exp_id_1> <exp_id_2>
 ```
 
-## 3. Verified Environment & Dependency Versions
-- **OS**: Windows 11 (native)
-- **Hardware**: Intel Core i7-13620H (10C/16T), 15.64 GB RAM, NVIDIA GeForce RTX 4050 Laptop GPU (6140 MiB VRAM), Driver 621.47 (CUDA 13.5 UMD), 81.99 GB free disk (before local sample/runs)
-- **Backend Python**: 3.14.6 (`fastapi 0.141.1`, `uvicorn 0.52.4`, `pydantic 2.13.4`, `opencv-python 5.0.0.93`, `open3d 0.20.0`, `numpy 2.4.4`, `scipy 1.17.1`, `scikit-image 0.26.0`, `pytest 9.1.1`)
-- **Isolated CUDA Splat Python**: 3.10.19 (`torch 2.4.1+cu124`, `gsplat 1.5.3+pt24cu124`, `scipy 1.15.3`, `numpy 1.26.4`, `plyfile 1.1.3`)
-- **External Tools**: FFmpeg `n8.1.3-18-g46d899d7a0`, COLMAP `4.2.1` CUDA (with `global_mapper` and ONNX ALIKED/LightGlue), `@playcanvas/splat-transform v3.13.1`
+## 3. Verified Workstation Environment & Dependency Versions
+- **OS**: Windows 11 Pro (native)
+- **Hardware**: Intel Core i9-13900K (8 P-cores/16T + 16 E-cores/16T = 24C/32T), 63.69 GB RAM (~49 GB free), NVIDIA GeForce RTX 4090 (23.99 GB total / 22.58 GB free VRAM), Driver 610.88, NVMe `C:` (`24.51 GB` free after purging pip cache; `390.6 GB` unallocated on Disk 1 + `1,863 GB` unallocated on Disk 0)
+- **Backend Python (`.venv`)**: 3.14.6 (`fastapi 0.165.2`, `uvicorn 0.56.0`, `pydantic 2.14.4`, `opencv-python 5.1.0.95`, `open3d 0.20.0`, `numpy 2.5.5`, `scipy 1.18.1`, `scikit-image 0.26.0`, `psutil 7.2.2`, `pytest 9.2.0`, `uv 0.13.13`)
+- **Isolated CUDA Splat Python (`tools/splat-env`)**: 3.10.22 (`torch 2.4.1+cu124`, `torchvision 0.19.1+cu124`, `gsplat 1.5.3+pt24cu124`, `lpips 0.1.4`, `scipy 1.15.3`, `numpy 1.26.4`, `plyfile 1.1.3`)
+- **External Tools**: FFmpeg `8.1` (`tools/ffmpeg/bin/`), COLMAP `4.2.1` CUDA (`tools/colmap-cuda/bin/`, with `global_mapper` and 256K Faiss vocab tree in `tools/colmap-vocab/`), `@playcanvas/splat-transform 3.13.1`
 - **Frontend**: Node `v26.2.0`, `react ^19.0.0`, `three ^0.187.0`, `@sparkjsdev/spark ^2.4.0`, `vite ^6.0.0`, `typescript ^5.7.2`
 
 ## 4. Implemented Features

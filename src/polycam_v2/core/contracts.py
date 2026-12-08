@@ -200,9 +200,12 @@ class TrainingMetrics(BaseModel):
     num_gaussians: int
     peak_vram_mb: float
     duration_sec: float
+    iter_per_sec: float | None = None
+    image_cache_mode: str | None = None
     resumed_from_checkpoint: str | None = None
     checkpoints: list[str] = Field(default_factory=list)
     oom_events: int = 0
+    fallbacks: list[str] = Field(default_factory=list)
     raw_ply_path: str
     history: list[dict[str, Any]] = Field(default_factory=list)
 

@@ -65,6 +65,8 @@ export default function App() {
   const [absgrad, setAbsgrad] = useState(false);
   const [antialiased, setAntialiased] = useState(true);
   const [shDegree, setShDegree] = useState(1);
+  const [progressiveRes, setProgressiveRes] = useState(false);
+  const [imageCacheMode, setImageCacheMode] = useState("auto");
   const [enableDense, setEnableDense] = useState(false);
   const [enableMesh, setEnableMesh] = useState(true);
   const [storageInput, setStorageInput] = useState("");
@@ -111,6 +113,8 @@ export default function App() {
     if (typeof p.absgrad === "boolean") setAbsgrad(p.absgrad);
     if (typeof p.antialiased === "boolean") setAntialiased(p.antialiased);
     if (typeof p.sh_degree === "number") setShDegree(p.sh_degree);
+    setProgressiveRes(typeof p.progressive_resolution === "boolean" ? p.progressive_resolution : false);
+    setImageCacheMode(typeof p.image_cache_mode === "string" ? p.image_cache_mode : "auto");
     if (typeof p.enable_dense === "boolean") setEnableDense(p.enable_dense);
     if (typeof p.enable_mesh === "boolean") setEnableMesh(p.enable_mesh);
   }, [preset, presets]);
@@ -213,6 +217,8 @@ export default function App() {
         absgrad,
         antialiased,
         sh_degree: shDegree,
+        progressive_resolution: progressiveRes,
+        image_cache_mode: imageCacheMode,
         enable_dense: enableDense,
         depth_backend: enableDense ? "colmap_mvs" : "none",
         enable_mesh: enableMesh,
@@ -281,14 +287,19 @@ export default function App() {
           {health && (
             <>
               <span className={`pill ${health.tools.ffmpeg && health.tools.colmap && health.tools.splat_python ? "ok" : "err"}`}>
-                Pipeline Tools: {health.tools.ffmpeg && health.tools.colmap && health.tools.splat_python ? "Ready" : "Incomplete"}
+                Tools: {health.tools.ffmpeg && health.tools.colmap && health.tools.splat_python ? "Ready" : "Incomplete"}
               </span>
-              {health.gpu && (
+              {health.cpu_pct !== undefined && health.ram_used_gb !== undefined && (
                 <span className="pill">
-                  {health.gpu.name}: {health.gpu.memory_used_mb.toFixed(0)}/{health.gpu.memory_total_mb.toFixed(0)} MB | {health.gpu.temperature_c}°C
+                  CPU {health.cpu_pct}% | RAM {health.ram_used_gb}/{health.ram_total_gb} GB
                 </span>
               )}
-              <span className="pill">Disk Free: {health.disk_free_gb} GB</span>
+              {health.gpu && (
+                <span className="pill">
+                  {health.gpu.name}: {(health.gpu.memory_used_mb / 1024).toFixed(1)}/{(health.gpu.memory_total_mb / 1024).toFixed(1)} GB | {health.gpu.utilization_pct ?? 0}% | {health.gpu.temperature_c ?? "?"}°C
+                </span>
+              )}
+              <span className={`pill ${health.disk_free_gb < 20 ? "warn" : ""}`}>Disk Free: {health.disk_free_gb} GB</span>
             </>
           )}
         </div>
@@ -475,7 +486,7 @@ export default function App() {
                         <input
                           type="number"
                           min={8}
-                          max={2000}
+                          max={5000}
                           value={maxFrames}
                           onChange={(e) => setMaxFrames(Number(e.target.value))}
                         />
@@ -517,7 +528,7 @@ export default function App() {
                           type="number"
                           step={64}
                           min={256}
-                          max={2048}
+                          max={4096}
                           value={resolution}
                           onChange={(e) => setResolution(Number(e.target.value))}
                         />
@@ -526,9 +537,9 @@ export default function App() {
                         <label>Iterations</label>
                         <input
                           type="number"
-                          step={500}
+                          step={1000}
                           min={200}
-                          max={50000}
+                          max={200000}
                           value={iterations}
                           onChange={(e) => setIterations(Number(e.target.value))}
                         />
@@ -537,9 +548,9 @@ export default function App() {
                         <label>Gaussian Budget</label>
                         <input
                           type="number"
-                          step={50000}
+                          step={100000}
                           min={10000}
-                          max={3000000}
+                          max={12000000}
                           value={maxGaussians}
                           onChange={(e) => setMaxGaussians(Number(e.target.value))}
                         />
@@ -555,9 +566,18 @@ export default function App() {
                         <label>SH Degree</label>
                         <select value={shDegree} onChange={(e) => setShDegree(Number(e.target.value))}>
                           <option value={0}>0 (Diffuse)</option>
-                          <option value={1}>1 (Balanced 6GB)</option>
-                          <option value={2}>2 (Specular)</option>
-                          <option value={3}>3 (Full)</option>
+                          <option value={1}>1 (Fast)</option>
+                          <option value={2}>2 (High Detail)</option>
+                          <option value={3}>3 (Max Fidelity)</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>Image Cache</label>
+                        <select value={imageCacheMode} onChange={(e) => setImageCacheMode(e.target.value)}>
+                          <option value="auto">auto (Hardware Aware)</option>
+                          <option value="gpu_uint8">gpu_uint8 (VRAM)</option>
+                          <option value="cpu_pinned">cpu_pinned (RAM)</option>
+                          <option value="disk">disk (Low RAM)</option>
                         </select>
                       </div>
                       <label className="checkbox-row">
@@ -567,6 +587,10 @@ export default function App() {
                       <label className="checkbox-row">
                         <input type="checkbox" checked={antialiased} onChange={(e) => setAntialiased(e.target.checked)} />
                         Mip-Splatting
+                      </label>
+                      <label className="checkbox-row">
+                        <input type="checkbox" checked={progressiveRes} onChange={(e) => setProgressiveRes(e.target.checked)} />
+                        Progressive Resolution
                       </label>
                       <label className="checkbox-row">
                         <input type="checkbox" checked={enableDense} onChange={(e) => setEnableDense(e.target.checked)} />
@@ -654,17 +678,18 @@ export default function App() {
                           </div>
                         </div>
                         <div className="metric-box">
-                          <div className="metric-label">Iteration</div>
+                          <div className="metric-label">Iteration / Speed</div>
                           <div className="metric-val">
                             {activeRun.progress.train_step !== undefined
-                              ? `${activeRun.progress.train_step}/${activeRun.progress.train_iterations}`
+                              ? `${activeRun.progress.train_step}/${activeRun.progress.train_iterations}${activeRun.progress.iter_per_sec ? ` (${activeRun.progress.iter_per_sec} it/s)` : ""}`
                               : "—"}
                           </div>
                         </div>
                         <div className="metric-box">
-                          <div className="metric-label">Gaussians</div>
+                          <div className="metric-label">Gaussians / Ckpt</div>
                           <div className="metric-val">
                             {activeRun.progress.num_gaussians?.toLocaleString() ?? "—"}
+                            {activeRun.progress.last_checkpoint_step ? ` (ckpt @ ${activeRun.progress.last_checkpoint_step})` : ""}
                           </div>
                         </div>
                         <div className="metric-box">

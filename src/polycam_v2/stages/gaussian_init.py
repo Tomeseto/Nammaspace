@@ -68,7 +68,7 @@ class DenseFusedInitializer(GeometryInitializer):
         dense_path = Path(dataset.dense_points_ply) if dataset.dense_points_ply else None
         if dense_path and dense_path.is_file():
             xyz, rgb = _load_ply_xyzrgb(dense_path)
-            max_init = min(config.max_gaussians // 2, 400_000)
+            max_init = min(config.max_gaussians // 2, config.max_init_points)
             if len(xyz) > max_init:
                 rng = np.random.default_rng(config.seed)
                 idx = rng.choice(len(xyz), size=max_init, replace=False)

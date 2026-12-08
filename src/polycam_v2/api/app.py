@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ..config.hardware import collect_system_telemetry
 from ..config.settings import AppSettings, PipelineConfig, get_preset_config, load_presets, resolve_settings
 from ..core.contracts import JobStatus, StageName
 from ..experiments.compare import compare_experiments
@@ -55,33 +56,7 @@ class ScaleCalibrationRequest(BaseModel):
 
 
 def _query_gpu_telemetry() -> dict[str, Any] | None:
-    smi = shutil.which("nvidia-smi")
-    if not smi:
-        return None
-    try:
-        proc = subprocess.run(
-            [
-                smi,
-                "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return None
-        parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
-        return {
-            "name": parts[0],
-            "memory_used_mb": float(parts[1]),
-            "memory_total_mb": float(parts[2]),
-            "temperature_c": float(parts[3]),
-            "utilization_pct": float(parts[4]),
-        }
-    except Exception:
-        return None
+    return collect_system_telemetry().get("gpu")
 
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
@@ -110,12 +85,19 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         cur_settings: AppSettings = app.state.settings
-        du = shutil.disk_usage(cur_settings.storage.root_dir)
+        telemetry = collect_system_telemetry(cur_settings.storage.root_dir)
         return {
             "status": "ok",
             "storage_root": str(cur_settings.storage.root_dir),
-            "disk_free_gb": round(du.free / (1024 ** 3), 2),
-            "disk_total_gb": round(du.total / (1024 ** 3), 2),
+            "disk_free_gb": telemetry["disk_free_gb"],
+            "disk_total_gb": telemetry["disk_total_gb"],
+            "cpu_pct": telemetry["cpu_pct"],
+            "cpu_cores": telemetry["cpu_cores"],
+            "cpu_threads": telemetry["cpu_threads"],
+            "ram_used_gb": telemetry["ram_used_gb"],
+            "ram_available_gb": telemetry["ram_available_gb"],
+            "ram_total_gb": telemetry["ram_total_gb"],
+            "budget": telemetry["budget"],
             "tools": {
                 "ffmpeg": bool(cur_settings.tools.ffmpeg_bin),
                 "ffprobe": bool(cur_settings.tools.ffprobe_bin),
@@ -125,7 +107,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 "openmvs": bool(cur_settings.tools.openmvs_dir),
                 "vocab_tree": bool(cur_settings.tools.vocab_tree_path),
             },
-            "gpu": _query_gpu_telemetry(),
+            "gpu": telemetry["gpu"],
         }
 
     @app.get("/api/presets")

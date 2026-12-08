@@ -4,6 +4,7 @@ import shutil
 import time
 from pathlib import Path
 
+from ..config.hardware import get_cached_resource_budget
 from ..config.settings import AppSettings, PipelineConfig
 from ..core.contracts import ReconstructionDataset, StageName, StageResult
 from ..core.interfaces import DepthEstimator, ProgressCallback
@@ -55,43 +56,56 @@ class ColmapMvsDepthEstimator(DepthEstimator):
             shutil.rmtree(work_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
 
-        if on_progress:
-            on_progress("dense_geometry", {"substage": "image_undistorter"})
-
-        _run_colmap(
-            [
-                "image_undistorter",
-                "--image_path",
-                str(images_dir),
-                "--input_path",
-                str(sparse_model),
-                "--output_path",
-                str(work_dir),
-                "--output_type",
-                "COLMAP",
-                "--max_image_size",
-                str(min(config.working_max_edge, 1024)),
-            ],
-            colmap_bin,
-        )
+        budget = get_cached_resource_budget()
+        threads = str(config.cpu_threads or budget.colmap_threads)
+        dense_edge = min(config.working_max_edge, config.dense_max_image_size)
+        cache_gb = str(max(4, min(32, int(budget.ram_budget_gb * 0.6))))
 
         if on_progress:
-            on_progress("dense_geometry", {"substage": "patch_match_stereo"})
+            on_progress("dense_geometry", {"substage": "image_undistorter", "max_image_size": dense_edge})
 
-        _run_colmap(
-            [
-                "patch_match_stereo",
-                "--workspace_path",
-                str(work_dir),
-                "--workspace_format",
-                "COLMAP",
-                "--PatchMatchStereo.geom_consistency",
-                "true",
-                "--PatchMatchStereo.max_image_size",
-                str(min(config.working_max_edge, 1024)),
-            ],
-            colmap_bin,
-        )
+        undist_args = [
+            "image_undistorter",
+            "--image_path",
+            str(images_dir),
+            "--input_path",
+            str(sparse_model),
+            "--output_path",
+            str(work_dir),
+            "--output_type",
+            "COLMAP",
+            "--copy_policy",
+            "HARD_LINK",
+            "--num_threads",
+            threads,
+            "--max_image_size",
+            str(dense_edge),
+        ]
+        if config.dense_max_views is not None:
+            undist_args.extend(["--num_patch_match_src_images", str(min(10, max(4, config.dense_max_views // 16)))])
+        _run_colmap(undist_args, colmap_bin)
+
+        if on_progress:
+            on_progress("dense_geometry", {"substage": "patch_match_stereo", "max_image_size": dense_edge})
+
+        pm_args = [
+            "patch_match_stereo",
+            "--workspace_path",
+            str(work_dir),
+            "--workspace_format",
+            "COLMAP",
+            "--PatchMatchStereo.geom_consistency",
+            "true",
+            "--PatchMatchStereo.max_image_size",
+            str(dense_edge),
+            "--PatchMatchStereo.cache_size",
+            cache_gb,
+            "--PatchMatchStereo.num_threads",
+            threads,
+        ]
+        if config.colmap_use_gpu:
+            pm_args.extend(["--PatchMatchStereo.gpu_index", "0"])
+        _run_colmap(pm_args, colmap_bin)
 
         if on_progress:
             on_progress("dense_geometry", {"substage": "stereo_fusion"})
@@ -106,6 +120,10 @@ class ColmapMvsDepthEstimator(DepthEstimator):
                 "COLMAP",
                 "--input_type",
                 "geometric",
+                "--StereoFusion.num_threads",
+                threads,
+                "--StereoFusion.cache_size",
+                cache_gb,
                 "--output_path",
                 str(fused_ply),
             ],
@@ -114,6 +132,11 @@ class ColmapMvsDepthEstimator(DepthEstimator):
 
         if fused_ply.is_file():
             dataset.dense_points_ply = str(fused_ply.resolve())
+            if config.cleanup_intermediates:
+                for transient in ("stereo", "images"):
+                    tdir = work_dir / transient
+                    if tdir.is_dir():
+                        shutil.rmtree(tdir, ignore_errors=True)
         return dataset
 
 
