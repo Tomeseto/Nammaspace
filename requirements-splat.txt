@@ -1,0 +1,16 @@
+# Isolated Gaussian Splatting CUDA environment (Python 3.10 + PyTorch 2.4.1 + CUDA 12.4)
+# Ready-built Windows CUDA wheels avoid requiring Visual Studio C++ build tools or system CUDA Toolkit.
+# Install via scripts/setup_env.py or:
+#   uv venv --python 3.10 tools/splat-env
+#   uv pip install --python tools/splat-env/Scripts/python.exe torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu124
+#   uv pip install --python tools/splat-env/Scripts/python.exe -r requirements-splat.txt --find-links https://docs.gsplat.studio/whl/gsplat/
+gsplat==1.5.3+pt24cu124
+numpy<2
+pillow>=10.0.0
+scipy<1.16
+plyfile>=1.0.0
+tqdm>=4.66.0
+packaging>=23.0
+setuptools<70
+lpips>=0.1.4
+torchvision>=0.19.0

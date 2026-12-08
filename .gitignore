@@ -1,0 +1,64 @@
+# Polycam V2 (NammaspaceV2) - keep binaries, datasets, videos, checkpoints, and large exports out of git
+
+# Python environments & caches
+.venv/
+.splat-venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Downloaded tools & model weights
+tools/
+checkpoints/
+models/
+*.pth
+*.pt
+*.onnx
+*.safetensors
+*.bin
+
+# User videos, datasets, runs, and local storage
+storage/
+external_data/
+runs/
+temp/
+tmp/
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.ply
+*.spz
+*.sog
+*.splat
+*.glb
+*.gltf
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Local config & secrets
+.env
+.env.*
+config/local_tools.json
+config/storage.local.json
+
+# OS / Editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

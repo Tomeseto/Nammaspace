@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polycam-v2"
+version = "0.1.0"
+description = "Polycam V2: Modular end-to-end video-based 3D Gaussian Splatting reconstruction platform"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.2.0",
+    "python-multipart>=0.0.9",
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+    "opencv-python>=4.9.0",
+    "pillow>=10.0.0",
+    "open3d>=0.18.0",
+    "psutil>=5.9.0",
+    "scikit-image>=0.22.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+polycam-v2 = "polycam_v2.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

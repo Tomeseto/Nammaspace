@@ -1,0 +1,12 @@
+{
+  "storage_dir": "%LOCALAPPDATA%/PolycamV2/storage",
+  "temp_dir": "%LOCALAPPDATA%/PolycamV2/temp",
+  "checkpoints_dir": "%LOCALAPPDATA%/PolycamV2/checkpoints",
+  "ffmpeg_bin": "",
+  "ffprobe_bin": "",
+  "colmap_bin": "",
+  "splat_python": "",
+  "openmvs_dir": "",
+  "splat_transform_bin": "",
+  "vocab_tree_path": ""
+}
